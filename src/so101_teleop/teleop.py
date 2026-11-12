@@ -26,6 +26,7 @@ from so101_teleop.ik import IKSolver, WorkspaceReach, load_so101_model
 from so101_teleop.backends.base import HandInputSource, HandState, RobotBackend
 from so101_teleop.backends.sim_robot import SimRobotBackend
 from so101_teleop.backends.mock_hand import MockHandSource
+from so101_teleop.backends.webcam_hand import WebcamHandSource
 
 
 class TeleopController:
@@ -183,9 +184,11 @@ class TeleopController:
 
 def run_teleop(
     backend_name: str = "sim",
-    hand_name: str = "mock",
+    hand_name: str = "webcam",
     port: str = DEFAULT_PORT,
     calibration_id: str = CALIBRATION_ID,
+    cam_id: int = 0,
+    show_preview: bool = True,
     headless: bool = False,
     max_steps: Optional[int] = None,
 ) -> None:
@@ -198,7 +201,21 @@ def run_teleop(
     else:
         raise ValueError(f"Unknown backend: {backend_name}")
 
-    if hand_name == "mock":
+    if hand_name == "webcam":
+        hand_source: HandInputSource = WebcamHandSource(
+            camera_id=cam_id,
+            show_preview=show_preview and not headless,
+        )
+        key_cb = None
+        print(
+            f"WebcamHandSource active on camera {cam_id}.\n"
+            "  Move palm in front of webcam: robot follows in 3D\n"
+            "  Tilt/twist wrist: robot wrist follows\n"
+            "  Pinch index & thumb: close gripper\n"
+            "  Make a fist: pause / resume teleoperation\n"
+            "  Press 'q' in webcam window or close MuJoCo viewer to exit"
+        )
+    elif hand_name == "mock":
         hand_source: HandInputSource = MockHandSource()
         key_cb = hand_source.key_callback
         print(
@@ -253,9 +270,11 @@ def run_teleop(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="SO-101 Teleoperation (Sim or Real)")
+    parser = argparse.ArgumentParser(description="SO-101 Teleoperation (Vision Webcam, Leap, or Mock)")
     parser.add_argument("--backend", choices=["sim", "real"], default="sim")
-    parser.add_argument("--hand", choices=["mock", "leap"], default="mock")
+    parser.add_argument("--hand", choices=["webcam", "mock", "leap"], default="webcam")
+    parser.add_argument("--cam-id", type=int, default=0, help="Camera index for webcam tracking")
+    parser.add_argument("--no-preview", action="store_true", help="Disable OpenCV camera preview window")
     parser.add_argument("--port", default=DEFAULT_PORT)
     parser.add_argument("--id", dest="calibration_id", default=CALIBRATION_ID)
     parser.add_argument("--headless", action="store_true")
@@ -267,6 +286,8 @@ def main() -> None:
         hand_name=args.hand,
         port=args.port,
         calibration_id=args.calibration_id,
+        cam_id=args.cam_id,
+        show_preview=not args.no_preview,
         headless=args.headless,
         max_steps=args.max_steps,
     )
@@ -274,3 +295,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

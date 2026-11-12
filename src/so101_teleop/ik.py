@@ -135,3 +135,4 @@ class IKSolver:
         mujoco.mj_forward(self.model, self.data)
         final_err = float(np.linalg.norm(target - self.data.xpos[self.tip_id]))
         return final_err
+

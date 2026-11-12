@@ -114,3 +114,4 @@ def test_rate_limiting_and_wrist_limits():
     assert ROLL_LIM[0] - 1.0 <= ctrl.sent["wrist_roll"] <= ROLL_LIM[1] + 1.0
     assert FLEX_LIM[0] - 1.0 <= ctrl.sent["wrist_flex"] <= FLEX_LIM[1] + 1.0
     robot.disconnect()
+

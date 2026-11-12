@@ -116,3 +116,4 @@ class MockHandSource(HandInputSource):
                 self._grab = 0.0 if self._grab > 0.5 else 1.0
             elif key == ord("H"):
                 self._visible = not self._visible
+

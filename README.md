@@ -54,7 +54,17 @@ Verifies:
 - Gripper lock and catch-up mechanism.
 - `MAX_STEP = 3.0°/frame` velocity rate limiting.
 
-### Launch Interactive Teleop in MuJoCo
+### Launch Vision-Based Teleop with your Webcam
+```bash
+.venv/bin/so101-teleop --backend sim --hand webcam
+```
+This opens your webcam (device `/dev/video0`) with MediaPipe 3D hand tracking and the live MuJoCo simulation side-by-side:
+- **Move palm in 3D (left/right, up/down, forward/back)** $\to$ Arm follows your hand live in MuJoCo.
+- **Tilt wrist up/down or rotate sideways** $\to$ Arm wrist copies pitch and roll.
+- **Pinch thumb and index finger** $\to$ Gripper smoothly closes.
+- **Make a fist and open** $\to$ Pauses / resumes tracking (re-center your hand freely).
+
+### Alternative: Mock Keyboard Hand (Without Camera)
 ```bash
 .venv/bin/so101-teleop --backend sim --hand mock
 ```

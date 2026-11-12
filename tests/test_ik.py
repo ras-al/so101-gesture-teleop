@@ -61,3 +61,4 @@ def test_workspace_reach_clamping():
     low_pt = reach.center + np.array([0.15, 0.0, -0.5])
     clamped_low = reach.clamp(low_pt)
     assert clamped_low[2] >= Z_MIN - 1e-6
+

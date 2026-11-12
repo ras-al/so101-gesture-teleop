@@ -79,3 +79,4 @@ class RealRobotBackend(RobotBackend):
             self.robot.bus.enable_torque()
         else:
             self.robot.bus.disable_torque()
+

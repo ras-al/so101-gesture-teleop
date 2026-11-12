@@ -35,3 +35,4 @@ def test_sim_backend_send_action_drives_joints():
     assert abs(obs1["shoulder_pan.pos"] - target_pan) < 5.0
     assert obs1["gripper.pos"] > 20.0
     robot.disconnect()
+
