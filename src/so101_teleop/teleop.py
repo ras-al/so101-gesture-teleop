@@ -104,52 +104,24 @@ class TeleopController:
 
     def step(self, hand: HandState) -> Dict[str, Any]:
         """Execute one teleop control cycle given the current HandState."""
-        # Update speed scale dynamically from UI slider if provided
-        if hand.ui_speed_scale is not None:
-            self.scale = hand.ui_speed_scale
-
         palm = hand.palm
+        pinch = min(1.0, hand.pinch / 0.8)
         pitch = hand.pitch
         roll = hand.roll
         grab = hand.grab
 
-        # Use left hand for pinch in 2-hand mode, otherwise right hand
-        if hand.is_two_hand:
-            pinch = min(1.0, hand.left_pinch / 0.8)
-        else:
-            pinch = min(1.0, hand.pinch / 0.8)
-
-        # Handle UI reset home button
-        if hand.ui_reset_home:
-            self.anchor_hand = None
-            for j in ARM_JOINTS:
-                self.sent[j] = 0.0
-                self.ik_data.qpos[self.ik_model.joint(j).qposadr[0]] = 0.0
-            mujoco.mj_forward(self.ik_model, self.ik_data)
-            self.ik_data.mocap_pos[0] = self.ik_data.xpos[self.ik_solver.tip_id].copy()
-
-        # Fist gesture toggle
-        active_grab = hand.left_grab if hand.is_two_hand else grab
         if palm is not None:
-            if not self.fist_down and active_grab > 0.9:
+            if not self.fist_down and grab > 0.9:
                 self.fist_down = True
                 self.paused = not self.paused
                 self.anchor_hand = None
-            elif self.fist_down and active_grab < 0.5:
+            elif self.fist_down and grab < 0.5:
                 self.fist_down = False
 
-        # Deadman trigger or pause condition
-        is_disabled = (not hand.engaged) or self.paused or (active_grab > 0.6)
-
-        if palm is None or is_disabled:
+        if palm is None or self.paused or grab > 0.6:
             self.anchor_hand = None
             self.grip_locked = True
-            if not hand.engaged:
-                status = "PAUSED (safety trigger)"
-            elif self.paused:
-                status = "PAUSED (fist to resume)"
-            else:
-                status = "holding"
+            status = "PAUSED (fist to resume)" if self.paused else "holding"
         else:
             if self.anchor_hand is None:
                 self.anchor_hand = palm.copy()
@@ -176,20 +148,14 @@ class TeleopController:
                 real_to_sim(roll_goal, "wrist_roll") - self.ik_data.qpos[self.qadr[4]]
             )
 
-            # Gripper control: UI slider override or pinch
-            if hand.ui_gripper_val is not None:
-                target_grip = float(np.clip(hand.ui_gripper_val, self.grip_closed, self.grip_open))
-            else:
-                target_grip = self.grip_open + pinch * (self.grip_closed - self.grip_open)
-
+            target_grip = self.grip_open + pinch * (self.grip_closed - self.grip_open)
             if self.grip_locked and target_grip <= self.grip + 2.0:
                 self.grip_locked = False
             if not self.grip_locked:
                 self.grip += self.smooth * (target_grip - self.grip)
 
-            mode_tag = "[2-HAND]" if hand.is_two_hand else "[1-HAND]"
             lock_msg = " | GRIP LOCKED" if self.grip_locked else ""
-            status = f"{mode_tag} pinch {pinch:.2f} pitch {pitch:5.0f} roll {roll:5.0f}{lock_msg}"
+            status = f"pinch {pinch:.2f} pitch {pitch:5.0f} roll {roll:5.0f}{lock_msg}"
 
         self.ik_data.qpos[self.grip_adr] = self.grip_lo + (self.grip / 100.0) * (
             self.grip_hi - self.grip_lo
