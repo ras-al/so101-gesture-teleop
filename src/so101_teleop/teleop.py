@@ -136,10 +136,9 @@ class TeleopController:
             self.anchor_ball += goal - raw  # slide anchor when clamped at boundary
             self.ik_data.mocap_pos[0] += self.smooth * (goal - self.ik_data.mocap_pos[0])
 
-            flex_goal = self.anchor_flex + self.wrist_gain * (pitch - self.anchor_pitch)
-            roll_goal = self.anchor_wroll + self.roll_gain * (roll - self.anchor_roll)
-            flex_goal = float(np.clip(flex_goal, *self.flex_lim))
-            roll_goal = float(np.clip(roll_goal, *self.roll_lim))
+            # Absolute orientation tracking: hand upright (0 deg) always resets robot wrist to 0 deg
+            flex_goal = float(np.clip(self.wrist_gain * pitch, *self.flex_lim))
+            roll_goal = float(np.clip(self.roll_gain * roll, *self.roll_lim))
 
             self.ik_data.qpos[self.qadr[3]] += self.smooth * (
                 real_to_sim(flex_goal, "wrist_flex") - self.ik_data.qpos[self.qadr[3]]
