@@ -28,14 +28,14 @@ GRIP_OPEN = 60.0
 GRIP_CLOSED = 0.0
 
 # Teleoperation dynamics
-SCALE = 0.5          # 10 cm of hand motion = 5 cm of arm motion
-SMOOTH = 0.15        # Exponential smoothing factor (0..1)
-MAX_STEP = 3.0       # Max degrees change per update frame sent to real/sim arm
+SCALE = 0.85         # Increased for wide, responsive desk workspace coverage
+SMOOTH = 0.18        # Exponential smoothing factor (0..1)
+MAX_STEP = 3.5       # Max degrees change per update frame sent to real/sim arm
 WRIST_GAIN = -1.0    # -1.0 = wrist bends opposite to leap pitch convention
 ROLL_GAIN = 1.0
 
 # Workspace boundaries (meters)
-Z_MIN = 0.05         # Table safety floor above base
+Z_MIN = 0.04         # Table safety floor above base
 
 # Servo tuning defaults (for real robot bringup)
 DEFAULT_PORT = os.environ.get("SO101_PORT", "/dev/ttyUSB0")
@@ -45,11 +45,11 @@ P_COEFF_HEAVY = 48
 MAX_TORQUE_LIMIT = 1000
 TORQUE_LIMIT_GRIPPER = 700
 
-# Leap coordinate transform:
-# Leap: x right, y up, z toward user -> Robot: x forward, y left, z up
+# Coordinate transform:
+# Hand: x right, y up, z forward toward camera -> Robot: x forward, y left, z up
 def leap_to_robot(v: np.ndarray) -> np.ndarray:
-    """Transform Leap Motion 3D displacement vector to robot coordinate frame."""
-    return np.array([-v[2], -v[0], v[1]])
+    """Transform hand 3D displacement vector to robot coordinate frame."""
+    return np.array([v[2], -v[0], v[1]])
 
 def real_to_sim(deg: float, joint_name: str) -> float:
     """Convert real arm degrees to MuJoCo simulation radians."""

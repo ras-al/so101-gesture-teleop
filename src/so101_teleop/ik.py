@@ -47,42 +47,54 @@ def load_so101_model(
 
 
 class WorkspaceReach:
-    """Computes and enforces reachable workspace envelope for the SO-101 arm."""
+    """Computes and enforces reachable cylindrical workspace envelope for the SO-101 arm."""
 
     def __init__(
         self,
         model: mujoco.MjModel,
         data: mujoco.MjData,
         z_min: float = Z_MIN,
-        r_min_ratio: float = 0.35,
-        r_max_ratio: float = 0.95,
+        z_max: float = 0.38,
+        r_min: float = 0.08,
+        r_max: float = 0.30,
+        pan_max_deg: float = 105.0,
     ):
         self.z_min = z_min
-        self.shoulder_id = model.body("upper_arm").id
-        self.elbow_id = model.body("lower_arm").id
-        self.wrist_id = model.body("wrist").id
+        self.z_max = z_max
+        self.r_min = r_min
+        self.r_max = r_max
+        self.pan_max_rad = float(np.radians(pan_max_deg))
 
-        # Update forward kinematics to measure link lengths
+        # Base rotation axis is at shoulder position (x_base, y_base)
+        self.shoulder_id = model.body("shoulder").id
         mujoco.mj_forward(model, data)
         self.center = data.xpos[self.shoulder_id].copy()
-        l1 = float(np.linalg.norm(data.xpos[self.elbow_id] - self.center))
-        l2 = float(np.linalg.norm(data.xpos[self.wrist_id] - data.xpos[self.elbow_id]))
-        total_len = l1 + l2
-
-        self.r_max = r_max_ratio * total_len
-        self.r_min = r_min_ratio * total_len
+        self.base_xy = self.center[:2].copy()
 
     def clamp(self, p: np.ndarray) -> np.ndarray:
-        """Clamp position p within spherical reach [r_min, r_max] and table floor z_min."""
-        v = p - self.center
-        r = float(np.linalg.norm(v))
-        if r > self.r_max:
-            v = v * (self.r_max / r)
-        elif 1e-6 < r < self.r_min:
-            v = v * (self.r_min / r)
+        """Clamp position p within cylindrical reach, pan limits, and table floor."""
+        clamped = np.array(p, dtype=float).copy()
 
-        clamped = self.center + v
-        clamped[2] = max(float(clamped[2]), self.z_min)
+        # 1. Height clamping
+        clamped[2] = float(np.clip(clamped[2], self.z_min, self.z_max))
+
+        # 2. Horizontal cylindrical reach & pan angle clamping
+        dx = clamped[0] - self.base_xy[0]
+        dy = clamped[1] - self.base_xy[1]
+        r_xy = float(np.sqrt(dx * dx + dy * dy))
+        theta = float(np.arctan2(dy, dx))
+
+        # Clamp pan angle to physical joint limits
+        theta = float(np.clip(theta, -self.pan_max_rad, self.pan_max_rad))
+
+        # Clamp horizontal radius
+        if r_xy > self.r_max:
+            r_xy = self.r_max
+        elif 1e-6 < r_xy < self.r_min:
+            r_xy = self.r_min
+
+        clamped[0] = self.base_xy[0] + r_xy * np.cos(theta)
+        clamped[1] = self.base_xy[1] + r_xy * np.sin(theta)
         return clamped
 
 

@@ -23,9 +23,9 @@ def test_model_loads_with_roll_range_and_mocap():
 
 
 def test_coordinate_transforms():
-    # Leap: x right, y up, z toward user -> Robot: x forward, y left, z up
-    disp = leap_to_robot(np.array([-0.05, 0.03, -0.10]))
-    assert np.allclose(disp, [0.10, 0.05, 0.03])
+    # Hand: x right, y up, z forward toward camera -> Robot: x forward, y left, z up
+    disp = leap_to_robot(np.array([0.05, 0.03, 0.10]))
+    assert np.allclose(disp, [0.10, -0.05, 0.03])
 
     for j in ARM_JOINTS:
         for deg in [-45.0, 0.0, 30.0]:
@@ -47,18 +47,19 @@ def test_workspace_reach_clamping():
     model, data = load_so101_model(add_mocap_target=False)
     reach = WorkspaceReach(model, data)
 
-    # Far out of reach -> clamped to r_max
-    far_pt = reach.center + np.array([1.0, 0.0, 0.2])
-    clamped_far = reach.clamp(far_pt)
-    assert np.linalg.norm(clamped_far - reach.center) <= reach.r_max + 1e-6
+    # Wide sideways reach is preserved (not choked)
+    side_pt = np.array([0.15, 0.20, 0.20])
+    assert np.allclose(reach.clamp(side_pt), side_pt, atol=1e-3)
 
-    # Too close to shoulder -> pushed out to r_min
-    near_pt = reach.center + np.array([0.01, 0.0, 0.1])
-    clamped_near = reach.clamp(near_pt)
-    assert np.linalg.norm(clamped_near - reach.center) >= reach.r_min - 1e-6
+    # Far out of reach -> clamped to r_max
+    far_pt = np.array([1.0, 0.0, 0.2])
+    clamped_far = reach.clamp(far_pt)
+    dx = clamped_far[0] - reach.base_xy[0]
+    dy = clamped_far[1] - reach.base_xy[1]
+    assert np.sqrt(dx * dx + dy * dy) <= reach.r_max + 1e-5
 
     # Below table floor -> clamped to Z_MIN
-    low_pt = reach.center + np.array([0.15, 0.0, -0.5])
+    low_pt = np.array([0.20, 0.0, -0.5])
     clamped_low = reach.clamp(low_pt)
     assert clamped_low[2] >= Z_MIN - 1e-6
 

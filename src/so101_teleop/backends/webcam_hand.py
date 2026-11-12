@@ -1,24 +1,42 @@
 """Webcam HandInputSource using OpenCV and MediaPipe HandLandmarker.
 
-Supports both:
+Features:
   - DUAL-HAND CONTROL (Recommended):
-      * Right Hand : Moves the arm in 3D (X, Y, Z) and Fist pauses/resumes.
+      * Right Hand : Moves the arm in 3D (X, Y, Z) and Fist toggles Pause/Resume.
       * Left Hand  : Controls wrist pitch tilt, wrist roll twist, and pinch gripper.
-  - SINGLE-HAND CONTROL (Fallback when 1 hand is visible):
-      * Single hand controls all position, wrist orientation, and gripper.
+  - SKELETAL WIREFRAME HUD:
+      * Full bone connections drawn on fingers and palm (no plain dots).
+      * Visual 2-jaw robotic gripper drawn at fingertips with dynamic pinch gauge.
+      * 3D motion gimbal and clutch lock badges.
 """
 
 import os
 from pathlib import Path
 import threading
 import time
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List, Tuple
 import numpy as np
 
 from so101_teleop.backends.base import HandInputSource, HandState
 
 
 MODEL_PATH = str(Path(__file__).resolve().parent.parent.parent.parent / "models" / "hand_landmarker.task")
+
+# 21 Hand Landmarks Skeleton Connections
+HAND_CONNECTIONS: List[Tuple[int, int]] = [
+    # Thumb
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    # Index finger
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    # Middle finger
+    (0, 9), (9, 10), (10, 11), (11, 12),
+    # Ring finger
+    (0, 13), (13, 14), (14, 15), (15, 16),
+    # Pinky finger
+    (0, 17), (17, 18), (18, 19), (19, 20),
+    # Palm knuckle bridge
+    (5, 9), (9, 13), (13, 17),
+]
 
 
 def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
@@ -37,19 +55,22 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
     hand_span = float(np.linalg.norm(middle_mcp[:2] - wrist[:2]))
     hand_span = max(1e-4, hand_span)
 
-    # Palm Center in Leap-like coordinates
-    # x: right is +X, left is -X
-    # y: up is +Y, down is -Y
-    # z: closer to camera is +Z, farther is -Z
+    # Palm Center in normalized camera coordinates
     palm_center = (wrist + middle_mcp + index_mcp + pinky_mcp) / 4.0
-    x_norm = (palm_center[0] - 0.5) * 2.0
-    y_norm = -(palm_center[1] - 0.5) * 2.0
-    z_norm = (hand_span - 0.22) * 1.5
-    palm_3d = np.array([x_norm * 0.20, y_norm * 0.20, z_norm])
+    x_norm = (palm_center[0] - 0.5) * 2.2
+    y_norm = -(palm_center[1] - 0.5) * 2.2
+    z_norm = (hand_span - 0.18) * 2.5
+
+    # 3D Position vector in meters:
+    # x: right (+X), left (-X)
+    # y: up (+Y), down (-Y)
+    # z: forward toward camera (+Z), backward (-Z)
+    palm_3d = np.array([x_norm * 0.25, y_norm * 0.25, z_norm * 0.25])
 
     # Pinch strength between thumb tip and index tip
     pinch_dist = float(np.linalg.norm(thumb_tip - index_tip)) / hand_span
-    pinch = float(np.clip((0.60 - pinch_dist) / 0.45, 0.0, 1.0))
+    # Responsive pinch curve: clamped when fingers touch
+    pinch = float(np.clip((0.62 - pinch_dist) / 0.44, 0.0, 1.0))
 
     # Fist / grab strength (fingertips curled toward wrist)
     tip_dists = [
@@ -87,9 +108,63 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
         "pts": pts,
         "center_x": palm_center[0],
         "wrist_px": wrist[:2],
+        "palm_center_px": palm_center[:2],
         "thumb_tip": thumb_tip,
         "index_tip": index_tip,
+        "middle_tip": middle_tip,
     }
+
+
+def _draw_hand_skeleton(frame, pts: np.ndarray, color: Tuple[int, int, int], thickness: int = 2) -> None:
+    """Draw full connected skeletal bones and joint nodes on camera frame."""
+    import cv2
+    h, w, _ = frame.shape
+    # Draw all 22 bone connections
+    for i1, i2 in HAND_CONNECTIONS:
+        p1 = (int(pts[i1, 0] * w), int(pts[i1, 1] * h))
+        p2 = (int(pts[i2, 0] * w), int(pts[i2, 1] * h))
+        cv2.line(frame, p1, p2, color, thickness, cv2.LINE_AA)
+
+    # Draw joint nodes
+    for i, pt in enumerate(pts):
+        px, py = int(pt[0] * w), int(pt[1] * h)
+        node_size = 4 if i in [4, 8, 12, 16, 20] else 3
+        cv2.circle(frame, (px, py), node_size + 1, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(frame, (px, py), node_size + 2, color, 1, cv2.LINE_AA)
+
+
+def _draw_robot_gripper_claw(frame, thumb_pt: np.ndarray, index_pt: np.ndarray, pinch: float) -> None:
+    """Draw a 2-jaw robotic claw overlay between thumb and index fingers."""
+    import cv2
+    h, w, _ = frame.shape
+    p_thumb = np.array([int(thumb_pt[0] * w), int(thumb_pt[1] * h)])
+    p_index = np.array([int(index_pt[0] * w), int(index_pt[1] * h)])
+
+    mid = ((p_thumb + p_index) / 2).astype(int)
+    diff = p_index - p_thumb
+    dist = float(np.linalg.norm(diff))
+    normal = np.array([-diff[1], diff[0]]) / max(1e-4, dist)
+
+    # Claw color: Cyan/Green when open, Bright Red/Orange when clamped
+    claw_col = (0, int(255 * (1.0 - pinch)), int(255 * pinch)) if pinch > 0.4 else (0, 255, 200)
+
+    # Draw mechanical claw fingers
+    ext = 22
+    t_claw1 = p_thumb + (normal * ext).astype(int)
+    t_claw2 = t_claw1 + (diff * 0.25).astype(int)
+
+    i_claw1 = p_index + (normal * ext).astype(int)
+    i_claw2 = i_claw1 - (diff * 0.25).astype(int)
+
+    # Draw claw lines
+    cv2.line(frame, tuple(p_thumb), tuple(t_claw1), claw_col, 3, cv2.LINE_AA)
+    cv2.line(frame, tuple(t_claw1), tuple(t_claw2), claw_col, 3, cv2.LINE_AA)
+    cv2.line(frame, tuple(p_index), tuple(i_claw1), claw_col, 3, cv2.LINE_AA)
+    cv2.line(frame, tuple(i_claw1), tuple(i_claw2), claw_col, 3, cv2.LINE_AA)
+
+    # Draw force clamping line between fingertips
+    cv2.line(frame, tuple(p_thumb), tuple(p_index), claw_col, 2 if pinch < 0.7 else 4, cv2.LINE_AA)
+    cv2.circle(frame, tuple(mid), 4 if pinch < 0.7 else 7, (0, 0, 255) if pinch > 0.7 else (255, 255, 255), -1)
 
 
 class WebcamHandSource(HandInputSource):
@@ -158,7 +233,7 @@ class WebcamHandSource(HandInputSource):
         options = HandLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=self.model_path),
             running_mode=VisionRunningMode.VIDEO,
-            num_hands=2,  # Track both hands
+            num_hands=2,
             min_hand_detection_confidence=0.5,
             min_hand_presence_confidence=0.5,
             min_tracking_confidence=0.5,
@@ -199,8 +274,6 @@ class WebcamHandSource(HandInputSource):
 
                 if len(hands) >= 2:
                     # Sort left-to-right across the mirrored screen:
-                    # User's Left hand appears on left (lower center_x)
-                    # User's Right hand appears on right (higher center_x)
                     hands.sort(key=lambda item: item["center_x"])
                     left_hand = hands[0]
                     right_hand = hands[1]
@@ -216,39 +289,42 @@ class WebcamHandSource(HandInputSource):
                         self._state.dual_mode = True
 
                     if self.show_preview:
-                        # Draw Left Hand (Orange/Yellow)
-                        for pt in left_hand["pts"]:
-                            cv2.circle(frame, (int(pt[0] * w), int(pt[1] * h)), 3, (0, 200, 255), -1)
-                        # Pinch line for left hand
-                        cv2.line(
-                            frame,
-                            (int(left_hand["thumb_tip"][0] * w), int(left_hand["thumb_tip"][1] * h)),
-                            (int(left_hand["index_tip"][0] * w), int(left_hand["index_tip"][1] * h)),
-                            (0, 0, 255) if left_hand["pinch"] > 0.5 else (0, 255, 255),
-                            2,
-                        )
+                        # 1. Left Hand: Golden Orange Skeleton + Robotic Gripper Claw
+                        _draw_hand_skeleton(frame, left_hand["pts"], color=(0, 180, 255), thickness=2)
+                        _draw_robot_gripper_claw(frame, left_hand["thumb_tip"], left_hand["index_tip"], left_hand["pinch"])
+
+                        grip_label = "CLAMPED" if left_hand["pinch"] > 0.7 else f"GRIPPER {int(left_hand['pinch']*100)}%"
                         cv2.putText(
                             frame,
-                            f"LEFT: Wrist/Grip (Pinch {left_hand['pinch']:.2f})",
-                            (int(left_hand["wrist_px"][0] * w) - 40, int(left_hand["wrist_px"][1] * h) - 15),
+                            f"LEFT: {grip_label}",
+                            (int(left_hand["wrist_px"][0] * w) - 50, int(left_hand["wrist_px"][1] * h) + 25),
                             cv2.FONT_HERSHEY_SIMPLEX,
-                            0.5,
-                            (0, 220, 255),
+                            0.55,
+                            (0, 200, 255),
                             2,
+                            cv2.LINE_AA,
                         )
 
-                        # Draw Right Hand (Cyan/Blue)
-                        for pt in right_hand["pts"]:
-                            cv2.circle(frame, (int(pt[0] * w), int(pt[1] * h)), 3, (255, 200, 0), -1)
-                        r_status = "PAUSE (fist)" if right_hand["grab"] > 0.5 else "ARM XYZ"
+                        # 2. Right Hand: Bright Cyan Skeleton + 3D Gimbal Crosshairs
+                        _draw_hand_skeleton(frame, right_hand["pts"], color=(255, 220, 0), thickness=2)
+
+                        # Draw palm center crosshair
+                        r_cx, r_cy = int(right_hand["palm_center_px"][0] * w), int(right_hand["palm_center_px"][1] * h)
+                        cv2.circle(frame, (r_cx, r_cy), 18, (255, 220, 0), 2, cv2.LINE_AA)
+                        cv2.line(frame, (r_cx - 24, r_cy), (r_cx + 24, r_cy), (255, 220, 0), 1, cv2.LINE_AA)
+                        cv2.line(frame, (r_cx, r_cy - 24), (r_cx, r_cy + 24), (255, 220, 0), 1, cv2.LINE_AA)
+
+                        r_status = "PAUSE (fist)" if right_hand["grab"] > 0.5 else "ARM 3D"
+                        r_col = (0, 0, 255) if right_hand["grab"] > 0.5 else (255, 220, 0)
                         cv2.putText(
                             frame,
                             f"RIGHT: {r_status}",
-                            (int(right_hand["wrist_px"][0] * w) - 40, int(right_hand["wrist_px"][1] * h) - 15),
+                            (int(right_hand["wrist_px"][0] * w) - 50, int(right_hand["wrist_px"][1] * h) + 25),
                             cv2.FONT_HERSHEY_SIMPLEX,
-                            0.5,
-                            (255, 200, 0),
+                            0.55,
+                            r_col,
                             2,
+                            cv2.LINE_AA,
                         )
 
                 elif len(hands) == 1:
@@ -262,23 +338,17 @@ class WebcamHandSource(HandInputSource):
                         self._state.dual_mode = False
 
                     if self.show_preview:
-                        for pt in single["pts"]:
-                            cv2.circle(frame, (int(pt[0] * w), int(pt[1] * h)), 3, (0, 255, 0), -1)
-                        cv2.line(
-                            frame,
-                            (int(single["thumb_tip"][0] * w), int(single["thumb_tip"][1] * h)),
-                            (int(single["index_tip"][0] * w), int(single["index_tip"][1] * h)),
-                            (0, 0, 255) if single["pinch"] > 0.5 else (255, 0, 0),
-                            2,
-                        )
+                        _draw_hand_skeleton(frame, single["pts"], color=(0, 255, 120), thickness=2)
+                        _draw_robot_gripper_claw(frame, single["thumb_tip"], single["index_tip"], single["pinch"])
                         cv2.putText(
                             frame,
-                            f"SINGLE HAND: Pinch {single['pinch']:.2f}",
-                            (int(single["wrist_px"][0] * w) - 40, int(single["wrist_px"][1] * h) - 15),
+                            f"SINGLE HAND: Pinch {int(single['pinch']*100)}%",
+                            (int(single["wrist_px"][0] * w) - 40, int(single["wrist_px"][1] * h) + 25),
                             cv2.FONT_HERSHEY_SIMPLEX,
-                            0.5,
-                            (0, 255, 0),
+                            0.55,
+                            (0, 255, 120),
                             2,
+                            cv2.LINE_AA,
                         )
 
                 else:
@@ -288,17 +358,31 @@ class WebcamHandSource(HandInputSource):
                         self._state.dual_mode = False
 
                 if self.show_preview:
+                    # Top HUD status banner
                     if self._state.dual_mode:
-                        mode_str = "DUAL-HAND MODE [R: 3D Pos | L: Wrist+Grip]"
+                        mode_str = "DUAL-HAND MODE [Right: 3D Pos | Left: Wrist + Gripper]"
                         mode_col = (0, 255, 255)
                     elif self._state.palm is not None:
-                        mode_str = "SINGLE-HAND MODE (Raise 2nd hand for dual)"
-                        mode_col = (0, 255, 0)
+                        mode_str = "SINGLE-HAND MODE (Raise other hand for dual mode)"
+                        mode_col = (0, 255, 120)
                     else:
-                        mode_str = "NO HAND DETECTED"
+                        mode_str = "NO HAND IN VIEW (Raise hand in front of webcam)"
                         mode_col = (0, 0, 255)
 
-                    cv2.putText(frame, mode_str, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.65, mode_col, 2)
+                    # Top dark semi-transparent banner bar
+                    cv2.rectangle(frame, (0, 0), (w, 38), (20, 20, 20), -1)
+                    cv2.putText(frame, mode_str, (12, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, mode_col, 2, cv2.LINE_AA)
+
+                    # Gripper percentage bar on bottom-left
+                    bar_w = 120
+                    bar_h = 10
+                    bx, by = 15, h - 20
+                    cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bar_h), (50, 50, 50), -1)
+                    fill_w = int(bar_w * self._state.pinch)
+                    bar_col = (0, 0, 255) if self._state.pinch > 0.7 else (0, 220, 255)
+                    cv2.rectangle(frame, (bx, by), (bx + fill_w, by + bar_h), bar_col, -1)
+                    cv2.putText(frame, f"Gripper: {int(self._state.pinch * 100)}%", (bx, by - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+
                     cv2.imshow("SO-101 Vision Hand Tracker", frame)
                     if cv2.waitKey(1) & 0xFF == ord("q"):
                         self._running = False

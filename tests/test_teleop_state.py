@@ -23,8 +23,8 @@ def test_relative_clutch_no_jump_on_entry():
     # First frame anchors at current ball position -> zero displacement
     assert np.allclose(info["target"], start_target, atol=1e-6)
 
-    # Move hand forward in Leap (-Z) -> target moves forward in Robot (+X)
-    hand2 = HandState(palm=np.array([0.12, 0.25, -0.15]), pinch=0.0, pitch=15.0, roll=-10.0, grab=0.0)
+    # Move hand forward (+Z) -> target moves forward in Robot (+X)
+    hand2 = HandState(palm=np.array([0.12, 0.25, 0.05]), pinch=0.0, pitch=15.0, roll=-10.0, grab=0.0)
     info2 = ctrl.step(hand2)
     assert info2["target"][0] > start_target[0]
     robot.disconnect()
