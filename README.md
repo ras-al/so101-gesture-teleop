@@ -54,15 +54,27 @@ Verifies:
 - Gripper lock and catch-up mechanism.
 - `MAX_STEP = 3.0°/frame` velocity rate limiting.
 
-### Launch Vision-Based Teleop with your Webcam
+### Launch 2-Hand Vision Teleop with Touchless In-Air HUD
 ```bash
 .venv/bin/so101-teleop --backend sim --hand webcam
 ```
-This opens your webcam (device `/dev/video0`) with MediaPipe 3D hand tracking and the live MuJoCo simulation side-by-side:
-- **Move palm in 3D (left/right, up/down, forward/back)** $\to$ Arm follows your hand live in MuJoCo.
-- **Tilt wrist up/down or rotate sideways** $\to$ Arm wrist copies pitch and roll.
-- **Pinch thumb and index finger** $\to$ Gripper smoothly closes.
-- **Make a fist and open** $\to$ Pauses / resumes tracking (re-center your hand freely).
+Opens your webcam with an interactive sci-fi HUD overlaid on the video:
+
+#### Two-Hand Control Layout
+| Hand | Role | Action |
+| --- | --- | --- |
+| **Right Hand** | **3D Spatial Joystick** | Controls the arm's XYZ position and wrist pitch/roll smoothly without palm tremor. |
+| **Left Hand** | **Gripper & In-Air Mouse** | Pinch index + thumb to close the gripper, or point with index finger to click screen buttons and drag sliders. |
+
+#### In-Air Virtual Widgets (No Mouse Needed)
+- **`[ ENGAGE / PAUSE ]` Button**: Hover or pinch over this button in the top right to freeze/resume robot movement.
+- **`[ RESET HOME ]` Button**: Tap in the air to smoothly return the arm to its default home pose.
+- **`[ SPEED ]` Slider**: Point and drag the left slider up/down to adjust sensitivity ($0.1\times$ precision to $1.0\times$ fast).
+- **`[ GRIP % ]` Slider**: Drag to set exact gripper opening percentage ($0\%$ closed to $100\%$ open).
+
+#### Safety Triggers
+- **Left Hand Fist**: Instantly locks/pauses the robot arm (deadman safety switch).
+- **Fall Back to 1 Hand**: If only one hand is in view, the system automatically switches to single-hand mode where your right hand handles both position and pinch.
 
 ### Alternative: Mock Keyboard Hand (Without Camera)
 ```bash

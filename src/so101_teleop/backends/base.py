@@ -8,12 +8,24 @@ import numpy as np
 
 @dataclass
 class HandState:
-    """Normalized hand tracking frame matching Leap Motion conventions."""
-    palm: Optional[np.ndarray] = None  # [x, y, z] in meters (Leap frame) or None if unseen
-    pinch: float = 0.0                 # 0.0 (open) .. 1.0 (closed)
-    pitch: float = 0.0                 # degrees
-    roll: float = 0.0                  # degrees
-    grab: float = 0.0                  # 0.0 (open) .. 1.0 (fist)
+    """Normalized hand tracking frame matching Leap Motion and 2-hand vision conventions."""
+    palm: Optional[np.ndarray] = None  # Right hand [x, y, z] in meters (Leap frame) or None if unseen
+    pinch: float = 0.0                 # Right hand pinch 0.0 (open) .. 1.0 (closed)
+    pitch: float = 0.0                 # Right hand pitch (degrees)
+    roll: float = 0.0                  # Right hand roll (degrees)
+    grab: float = 0.0                  # Right hand grab 0.0 (open) .. 1.0 (fist)
+
+    # 2-Hand Bimanual controls
+    left_palm: Optional[np.ndarray] = None
+    left_pinch: float = 0.0            # Left hand pinch (drives gripper in 2-hand mode)
+    left_grab: float = 0.0             # Left hand fist (clutch toggle / deadman)
+    is_two_hand: bool = False          # True when both hands are detected
+
+    # In-Air Virtual UI & Trigger state
+    engaged: bool = True               # Deadman safety trigger: False = arm motion frozen
+    ui_speed_scale: float = 0.5        # Speed scale slider (0.1x to 1.0x)
+    ui_gripper_val: Optional[float] = None  # Direct slider override for gripper (0 to 100)
+    ui_reset_home: bool = False        # True when [RESET HOME] button is pressed
 
 
 class RobotBackend(ABC):
