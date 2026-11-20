@@ -60,17 +60,75 @@ Verifies:
 ```
 This opens your webcam (device `/dev/video0`) with MediaPipe 3D hand tracking and the live MuJoCo simulation side-by-side.
 
-#### 🎮 Dual-Hand Control Scheme (Recommended)
-When both hands are raised in front of the camera, the system automatically activates **Decoupled Dual-Hand Control**:
+#### 5-Second Base Neutral Calibration & Anti-Shiver Control
+1. **5.0s Calibration Phase**: On startup, hold your hand resting in front of the camera. The on-screen progress bar fills from 0% to 100%, locking your neutral resting hand $(X_0, Y_0, Z_0)$ and span as the zero reference frame before movement is allowed. Press `'c'` anytime to recalibrate.
+2. **Anti-Shiver Deadband (2.5 cm)**: Tremors inside 2.5 cm are filtered to zero displacement, eliminating hovering jitter.
+3. **Intentional Force Curve ($u^{1.6}$)**: Movement outside the deadband applies a progressive power resistance curve ("strong force like real 3D"), preventing accidental twitches.
+4. **Live Movement Banner**: A real-time HUD displays active direction (e.g. `--> MOVING RIGHT (X+) : 42 mm/s`) and mode badges.
 
-| Hand | Role | What it Controls |
+#### 🎮 Decoupled Two-Hand Control (Automatic Multi-Hand Detection)
+When both hands are visible to the webcam, the system automatically engages **Decoupled Two-Hand Control**:
+
+| Hand | Role & HUD Wireframe | What It Controls |
 | :--- | :--- | :--- |
-| **Right Hand** (Cyan) | **Arm Position ($X, Y, Z$)** | • Move palm left/right, up/down, forward/back to steer the arm.<br/>• **Make a fist**: Pause / resume clutch (re-center hand). |
-| **Left Hand** (Orange) | **Wrist & Gripper** | • **Tilt hand up/down**: Bends wrist flex.<br/>• **Rotate hand sideways**: Spins wrist roll.<br/>• **Pinch thumb & index**: Squeezes the gripper shut. |
+| **Right Hand** | **Arm Translation ($X, Y, Z$)**<br/>*(Cyan wireframe with `RIGHT: POS (XYZ)` badge)* | • Steers end-effector $(X, Y, Z)$ through 3-DOF IK (`shoulder_pan`, `shoulder_lift`, `elbow_flex`).<br/>• **Fist**: Clutch / pause toggle (re-position hand comfortably). |
+| **Left Hand** | **Wrist Orientation & Gripper**<br/>*(Orange wireframe with 2-jaw gripper claw)* | • **Tilt fingers up/down**: Bends `wrist_flex` pitch.<br/>• **Twist hand sideways**: Spins `wrist_roll` roll.<br/>• **Pinch (Thumb + Index)**: Precision proportional gripper pinch.<br/>• **Open Palm / Closed Fist**: Opens / closes the gripper claw. |
 
-*(If you only show one hand, it smoothly falls back to Single-Hand All-in-One control).*
+*(If only one hand is shown, the system automatically falls back to **1-Hand All-In-One** control where a single hand drives translation, wrist, and gripper simultaneously).*
 
-### Alternative: Mock Keyboard Hand (Without Camera)
+#### ✋ Gesture Control Scheme & Mode State Machine
+
+| Control Mode | Behavior & Activation |
+| :--- | :--- |
+| **`CALIBRATING`** | Active for first 5.0s. Robot holds resting home pose. |
+| **`STANDBY`** | Holds position safely. Show **Open Palm** or **OK Sign** to activate. |
+| **`NORMAL`** | Standard 1:1 sensitivity. Hand displacement drives end-effector XYZ. |
+| **`PRECISION`** | Triggered by **Pinch**. Reduces speed to **25%** for fine millimeter positioning. |
+| **`E-STOP`** | Software safety interlock (Spacebar/Esc). Holds arm; ordinary gestures cannot override. |
+
+#### 🤖 Gesture-to-Robot Action Commands
+
+| Gesture | Robot Action |
+| :--- | :--- |
+| **Move hand Right / Left** | Move end effector Right / Left |
+| **Move hand Up / Down** | Move end effector Up / Down |
+| **Move hand Toward / Away from Camera** | Move end effector Forward / Backward |
+| **Tilt wrist Up / Down** | Pitch wrist flex |
+| **Twist wrist Left / Right** | Roll wrist |
+| **Open Palm** | Open gripper fully |
+| **Closed Fist** | Close gripper fully |
+| **Pinch (Thumb + Index)** | Precision mode (25% speed) & fine proportional pinch |
+| **V-Sign (Peace)** | Save current 3D position & joint angles as Waypoint |
+| **OK Sign / Thumbs Up** | Confirm / Activate from Standby / Resume |
+| **Thumbs Down** | Pause / enter Standby |
+| **Crossed Fingers** | Return to calibrated Home position |
+| **Spacebar / ESC** | Independent Emergency Stop (Safety Interlock) |
+
+---
+
+## 2. ROS 2 Humble Integration (Digital Twin -> Hardware Bridge)
+
+Run the ROS 2 gesture controller node:
+```bash
+.venv/bin/so101-gesture-ros2 --backend sim --hand webcam --rate 50.0
+```
+
+### ROS 2 Architecture
+The node establishes a complete pipeline:
+$$\text{Webcam} \longrightarrow \text{Vision Filter \& Calibration} \longrightarrow \text{MuJoCo Digital Twin IK} \longrightarrow \text{ROS 2 Topics} \longrightarrow \text{Hardware / Controllers}$$
+
+- **Published Topics**:
+  - `/so101/joint_trajectory_controller/joint_trajectory` (`trajectory_msgs/JointTrajectory`): For standard ROS 2 controllers & MoveIt 2.
+  - `/robot_arm/joint_commands` (`std_msgs/Float64MultiArray`): Direct joint angles for micro-ROS or serial motor drivers.
+  - `/robot_arm/teleop_status` (`std_msgs/String`): Broadcasts live JSON telemetry (mode, gesture, coordinates, IK error, actual joint states).
+  - `/robot_arm/waypoints` (`std_msgs/String`): Broadcasts saved waypoint list.
+- **Subscribed Topics**:
+  - `/joint_states` (`sensor_msgs/JointState`): Real-time hardware feedback monitoring with timeout detection (>1.0s triggers safe hold).
+  - `/robot_arm/emergency_stop` (`std_msgs/Bool`): External physical safety interlock.
+
+---
+
+## 3. Alternative: Mock Keyboard Hand (Without Camera)
 ```bash
 .venv/bin/so101-teleop --backend sim --hand mock
 ```
@@ -126,7 +184,7 @@ The wrist joints (`wrist_flex` and `wrist_roll`) copy hand tilt and roll directl
 ## 4. Hardware Bring-Up Guide (When Ready)
 
 ### A. SO-101 Follower Arm
-1. **Power Supply:** Use a 12V DC power supply rated for **at least 5A** (or bench supply). USB alone only powers logic, not STS3215 servos.
+1. **Power Supply:** Match the supply to your servos. **7.4V STS3215 (standard, cheapest): use a 5V 4A+ supply** (6-7.4V bench supply also OK). **12V STS3215 (high-torque): use 12V 5A+.** Never put 12V on 7.4V servos - it destroys them. USB alone only powers logic, not the servos. 3D-print files are in `hardware/SO-ARM100/STL/SO101/`.
 2. **Wrist Roll Stop Avoidance:** The wrist roll joint has a physical bump. During LeRobot calibration, center the servo halfway between the mechanical stops so the $-180^\circ / +180^\circ$ wrap point falls inside the unreachable bump zone.
 3. **Servo Tuning:** Ensure writes occur while torque is disabled:
    - Proportional gain: `P_Coefficient = 32` for all joints, `48` for shoulder lift, elbow flex, and wrist roll.

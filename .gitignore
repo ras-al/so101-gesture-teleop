@@ -26,3 +26,6 @@ htmlcov/
 *~
 .DS_Store
 
+
+# Downloaded hardware CAD (TheRobotStudio/SO-ARM100)
+hardware/

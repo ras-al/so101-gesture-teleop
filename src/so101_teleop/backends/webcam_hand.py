@@ -1,17 +1,25 @@
 """Webcam HandInputSource using OpenCV and MediaPipe HandLandmarker.
 
 Features:
-  - ANTI-SHIVER 1-EURO FILTER:
-      * Adaptive cutoff filter kills landmark trembling when resting, with zero lag on quick motion.
-  - COMPLETE HAND TRACKING:
-      * Position is anchored on the rigid bony core of the entire hand (wrist + 5 MCP knuckles).
-  - PLANAR ROBUST ORIENTATION:
-      * Roll angle is computed directly in the 2D camera plane: perfectly stable even when hand is flat.
-      * When hand returns to upright (0 deg), the robot wrist returns to 0 deg immediately.
-  - SKELETAL WIREFRAME HUD:
-      * Full bone connections drawn on fingers and palm (no plain dots).
-      * Visual 2-jaw robotic gripper drawn at fingertips with dynamic pinch gauge.
-      * 3D motion gimbal and clutch lock badges.
+  - 5-SECOND BASE NEUTRAL HAND CALIBRATION:
+      * Analyzes resting hand position and span for 5.0 seconds on startup (or on 'c' key).
+      * Displays an on-screen animated progress countdown bar.
+      * Locks calibrated baseline (X0, Y0, Z0) as the reference frame before teleop engages.
+  - INTENTIONAL RESISTANCE & ANTI-SHIVER DEADZONE ("Strong Force Like Real 3D"):
+      * Dual 1-Euro adaptive low-pass filter eliminates tremors when resting.
+      * 2.5 cm radial deadband filters out subtle physiological twitching.
+      * Non-linear power resistance curve requires deliberate displacement to move the arm.
+  - LIVE ON-SCREEN MOVEMENT MESSAGING & TELEMETRY HUD:
+      * Prominent directional action banners (e.g. "--> MOVING RIGHT: 45 mm/s | TARGET: +X").
+      * Full skeletal wireframe with 2-jaw robotic gripper lines and clamping gauge.
+      * Real-time mode badges: CALIBRATING, STANDBY, NORMAL, PRECISION, EMERGENCY STOP.
+  - 3-MODE GESTURE STATE MACHINE & SPECIAL ROBOTIC COMMANDS:
+      * STANDBY: Safely holds position until confirmed by Open Palm or OK sign.
+      * NORMAL: Hand displacement controls robot end effector. Palm opens gripper, Fist closes.
+      * PRECISION: Triggered by Pinch (thumb+index). Reduces movement speed to 25% for fine control.
+      * Special Gestures: V-Sign (save waypoint), OK Sign (confirm), Thumbs Up (resume),
+        Thumbs Down (pause/hold), Crossed Fingers (return home).
+      * Independent software Emergency Stop (Spacebar / ESC).
 """
 
 import os
@@ -22,6 +30,14 @@ from typing import Optional, Dict, Any, List, Tuple
 import numpy as np
 
 from so101_teleop.backends.base import HandInputSource, HandState
+from gesture_recognition.gesture_definitions import (
+    FingerName,
+    Handedness,
+    StaticGesture,
+    DynamicGesture,
+)
+from gesture_recognition.gesture_classifier import GestureClassifier
+from gesture_recognition.landmark_processor import LandmarkProcessor, OneEuroFilter
 
 
 MODEL_PATH = str(Path(__file__).resolve().parent.parent.parent.parent / "models" / "hand_landmarker.task")
@@ -38,47 +54,9 @@ HAND_CONNECTIONS: List[Tuple[int, int]] = [
     (0, 13), (13, 14), (14, 15), (15, 16),
     # Pinky finger
     (0, 17), (17, 18), (18, 19), (19, 20),
-    # Palm knuckle bridge
-    (5, 9), (9, 13), (13, 17),
+    # Palm knuckle bridge & heel
+    (5, 9), (9, 13), (13, 17), (0, 17),
 ]
-
-
-class OneEuroFilter:
-    """Adaptive low-pass filter (Casiez et al., CHI 2012) for jitter-free tracking."""
-
-    def __init__(self, min_cutoff: float = 1.0, beta: float = 0.01, d_cutoff: float = 1.0):
-        self.min_cutoff = min_cutoff
-        self.beta = beta
-        self.d_cutoff = d_cutoff
-        self.x_prev: Optional[np.ndarray] = None
-        self.dx_prev: Optional[np.ndarray] = None
-        self.t_prev: Optional[float] = None
-
-    def _smoothing_factor(self, dt: float, cutoff: float) -> float:
-        r = 2.0 * np.pi * cutoff * dt
-        return r / (r + 1.0)
-
-    def filter(self, x: np.ndarray, t: float) -> np.ndarray:
-        x_arr = np.array(x, dtype=float)
-        if self.t_prev is None:
-            self.x_prev = x_arr.copy()
-            self.dx_prev = np.zeros_like(x_arr)
-            self.t_prev = t
-            return self.x_prev.copy()
-
-        dt = max(1e-4, t - self.t_prev)
-        self.t_prev = t
-
-        dx = (x_arr - self.x_prev) / dt
-        edx = self._smoothing_factor(dt, self.d_cutoff)
-        dx_hat = edx * dx + (1.0 - edx) * self.dx_prev
-        self.dx_prev = dx_hat
-
-        cutoff = self.min_cutoff + self.beta * float(np.linalg.norm(dx_hat))
-        a = self._smoothing_factor(dt, cutoff)
-        x_hat = a * x_arr + (1.0 - a) * self.x_prev
-        self.x_prev = x_hat
-        return x_hat
 
 
 def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
@@ -94,8 +72,7 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
     pinky_mcp = pts[17]
     pinky_tip = pts[20]
 
-    # 1. Complete hand center using the rigid core of the hand
-    # (wrist + 5 base knuckles: thumb base, index, middle, ring, pinky)
+    # Rigid core of the complete hand (wrist + 5 MCP base knuckles)
     core_landmarks = pts[[0, 2, 5, 9, 13, 17]]
     hand_center = np.mean(core_landmarks, axis=0)
 
@@ -103,36 +80,28 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
     hand_span = float(np.linalg.norm(middle_mcp[:2] - wrist[:2]))
     hand_span = max(1e-4, hand_span)
 
-    # Normalized camera coordinates
+    # Normalized camera coordinates centered at (0.5, 0.5)
     x_norm = (hand_center[0] - 0.5) * 2.2
     y_norm = -(hand_center[1] - 0.5) * 2.2
     z_norm = (hand_span - 0.18) * 2.5
 
-    # 3D Position vector in meters:
-    # x: right (+X), left (-X)
-    # y: up (+Y), down (-Y)
-    # z: forward toward camera (+Z), backward (-Z)
+    # 3D Position vector in meters
     palm_3d = np.array([x_norm * 0.25, y_norm * 0.25, z_norm * 0.25])
 
-    # 2. Planar Roll Angle (Computed directly in 2D image plane)
-    # Vector from wrist (0) to middle knuckle (9)
+    # Planar Roll Angle (Computed directly in 2D image plane)
     dx = middle_mcp[0] - wrist[0]
-    dy = -(middle_mcp[1] - wrist[1])  # Up is positive
-    # Upright hand -> dx=0, dy>0 -> arctan2(0, dy) = 0.0 degrees!
-    # Tilting right -> positive degrees; tilting left -> negative degrees.
+    dy = -(middle_mcp[1] - wrist[1])
     roll = float(np.degrees(np.arctan2(dx, dy)))
 
-    # 3. Planar Pitch Angle (Tilting fingers forward towards camera)
+    # Planar Pitch Angle (Tilting fingers forward towards camera)
     tip_vec = middle_tip - middle_mcp
     d_plane = float(np.linalg.norm(tip_vec[:2]))
-    # When fingers point straight up: tip_vec[2] ~ 0 -> pitch = 0 deg
-    # When fingers bend toward camera: tip_vec[2] < 0 -> negative pitch
     pitch = float(np.degrees(np.arctan2(tip_vec[2], max(1e-4, d_plane)))) * 1.5
+    pitch = float(np.clip(pitch, -90.0, 90.0))
 
-    # 4. Pinch strength between thumb tip and index tip
+    # Pinch strength between thumb tip and index tip
     pinch_dist = float(np.linalg.norm(thumb_tip - index_tip)) / hand_span
     raw_pinch = float(np.clip((0.60 - pinch_dist) / 0.40, 0.0, 1.0))
-    # Deadband filter to prevent flickering
     if raw_pinch < 0.06:
         pinch = 0.0
     elif raw_pinch > 0.90:
@@ -140,7 +109,7 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
     else:
         pinch = raw_pinch
 
-    # 5. Fist / grab strength (fingertips curled toward wrist)
+    # Fist / grab strength (fingertips curled toward wrist)
     tip_dists = [
         np.linalg.norm(index_tip - wrist),
         np.linalg.norm(middle_tip - wrist),
@@ -169,6 +138,7 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
         "thumb_tip": thumb_tip,
         "index_tip": index_tip,
         "middle_tip": middle_tip,
+        "hand_span": hand_span,
     }
 
 
@@ -220,9 +190,9 @@ def _draw_robot_gripper_claw(frame, thumb_pt: np.ndarray, index_pt: np.ndarray, 
 
 class WebcamHandSource(HandInputSource):
     """
-    Tracks bare hand(s) in 3D using standard USB/built-in webcam and MediaPipe.
-
-    Includes 1-Euro adaptive low-pass filtering to eliminate all trembling/shivering.
+    Vision-based hand controller with mandatory 5-second neutral calibration,
+    anti-shiver deadband + force resistance shaping, 3-mode gesture state machine,
+    and live on-screen messaging.
     """
 
     def __init__(
@@ -231,11 +201,17 @@ class WebcamHandSource(HandInputSource):
         model_path: Optional[str] = None,
         show_preview: bool = True,
         mirror: bool = True,
+        calibration_duration: float = 5.0,
+        deadzone_radius: float = 0.025,
+        force_exponent: float = 1.6,
     ):
         self.camera_id = camera_id
         self.model_path = model_path or MODEL_PATH
         self.show_preview = show_preview
         self.mirror = mirror
+        self.calibration_duration = calibration_duration
+        self.deadzone_radius = deadzone_radius
+        self.force_exponent = force_exponent
 
         self._lock = threading.Lock()
         self._state = HandState()
@@ -247,6 +223,61 @@ class WebcamHandSource(HandInputSource):
         self._pos_filter_l = OneEuroFilter(min_cutoff=0.8, beta=0.015)
         self._angle_filter = OneEuroFilter(min_cutoff=1.0, beta=0.02)
         self._pinch_filter = OneEuroFilter(min_cutoff=1.2, beta=0.02)
+
+        # Standalone gesture classifier & landmark processor
+        self.processor = LandmarkProcessor()
+        self.classifier = GestureClassifier()
+
+        # Calibration state
+        self.calibrated: bool = False
+        self.calibrating: bool = True
+        self.calib_elapsed: float = 0.0
+        self.calib_last_time: Optional[float] = None
+        self.calib_samples_pos: List[np.ndarray] = []
+        self.calib_samples_span: List[float] = []
+        self.calibrated_origin: Optional[np.ndarray] = None
+        self.calibrated_span: float = 0.18
+
+        # Mode State Machine: CALIBRATING -> STANDBY -> NORMAL / PRECISION
+        self.current_mode: str = "CALIBRATING"
+        self.emergency_stop: bool = False
+
+        # Live movement notification banner
+        self.active_movement_msg: str = "INITIALIZING..."
+        self.active_gesture: StaticGesture = StaticGesture.NONE
+        self.gesture_confidence: float = 0.0
+        self.saved_waypoints: List[np.ndarray] = []
+        self.last_waypoint_saved_time: float = -1.0
+
+        # Velocity tracking
+        self._last_calc_pos: Optional[np.ndarray] = None
+        self._last_calc_time: Optional[float] = None
+        self._calculated_velocity: np.ndarray = np.zeros(3)
+
+    def reset_calibration(self) -> None:
+        """Trigger re-calibration of the 5-second neutral hand base."""
+        with self._lock:
+            self.calibrated = False
+            self.calibrating = True
+            self.calib_elapsed = 0.0
+            self.calib_last_time = None
+            self.calib_samples_pos.clear()
+            self.calib_samples_span.clear()
+            self.calibrated_origin = None
+            self.current_mode = "CALIBRATING"
+            self.active_movement_msg = "CALIBRATION RE-STARTED: HOLD HAND STEADY"
+
+    def toggle_emergency_stop(self) -> bool:
+        """Toggle the independent software safety emergency stop."""
+        with self._lock:
+            self.emergency_stop = not self.emergency_stop
+            if self.emergency_stop:
+                self.current_mode = "E-STOP"
+                self.active_movement_msg = "EMERGENCY STOPPED! PRESS SPACE TO RESET"
+            else:
+                self.current_mode = "STANDBY" if self.calibrated else "CALIBRATING"
+                self.active_movement_msg = "E-STOP CLEARED: IN STANDBY"
+            return self.emergency_stop
 
     def open(self) -> None:
         if not os.path.isfile(self.model_path):
@@ -262,8 +293,13 @@ class WebcamHandSource(HandInputSource):
     def close(self) -> None:
         self._running = False
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
-            self._thread = None
+            # The worker must leave MediaPipe/OpenCV cleanly before the interpreter
+            # exits; killing it mid-inference aborts the process ("terminate called
+            # without an active exception"). Model start-up alone can take seconds.
+            self._thread.join(timeout=10.0)
+            if self._thread.is_alive():
+                print("[WebcamHandSource] Warning: camera thread did not stop in time")
+        self._thread = None
 
     def read(self) -> HandState:
         with self._lock:
@@ -274,7 +310,54 @@ class WebcamHandSource(HandInputSource):
                 roll=self._state.roll,
                 grab=self._state.grab,
                 dual_mode=self._state.dual_mode,
+                gesture=self._state.gesture,
+                dynamic_gesture=self._state.dynamic_gesture,
+                confidence=self._state.confidence,
+                active_message=self._state.active_message,
+                mode=self._state.mode,
+                calibrated=self._state.calibrated,
+                calibration_progress=self._state.calibration_progress,
+                calibrated_origin=self._state.calibrated_origin.copy() if self._state.calibrated_origin is not None else None,
+                emergency_stop=self._state.emergency_stop,
+                raw_velocity=self._state.raw_velocity.copy() if self._state.raw_velocity is not None else None,
             )
+
+    def _apply_deadband_and_force_curve(self, raw_pos: np.ndarray) -> Tuple[np.ndarray, str]:
+        """Apply anti-shiver deadband and power resistance shaping relative to calibrated base."""
+        if self.calibrated_origin is None:
+            return raw_pos, "UNSET BASE"
+
+        diff = raw_pos - self.calibrated_origin
+        r = float(np.linalg.norm(diff))
+
+        # 1. Deadband filter: eliminates trembling/shivering inside 2.5 cm
+        if r < self.deadzone_radius:
+            return self.calibrated_origin.copy(), "STABLE HOLD (DEADZONE)"
+
+        # 2. Shift displacement outside deadband
+        excess_dir = diff / max(1e-4, r)
+        excess_mag = r - self.deadzone_radius
+
+        # 3. Progressive force resistance curve ("strong force needed to move")
+        d_max = 0.18
+        u = min(1.0, excess_mag / d_max)
+        u_shaped = u ** self.force_exponent
+        effective_mag = u_shaped * d_max
+        effective_pos = self.calibrated_origin + excess_dir * effective_mag
+
+        # Determine directional text for user feedback
+        dx, dy, dz = diff[0], diff[1], diff[2]
+        ax, ay, az = abs(dx), abs(dy), abs(dz)
+        speed_mm = float(np.linalg.norm(self._calculated_velocity) * 1000.0)
+
+        if ax >= ay and ax >= az:
+            dir_text = f"--> MOVING RIGHT (X+) : {speed_mm:.0f} mm/s" if dx > 0 else f"<-- MOVING LEFT (X-) : {speed_mm:.0f} mm/s"
+        elif ay >= ax and ay >= az:
+            dir_text = f"^ MOVING UP (Z+) : {speed_mm:.0f} mm/s" if dy > 0 else f"v MOVING DOWN (Z-) : {speed_mm:.0f} mm/s"
+        else:
+            dir_text = f"[+] PUSHING FORWARD (Y+) : {speed_mm:.0f} mm/s" if dz > 0 else f"[-] PULLING BACKWARD (Y-) : {speed_mm:.0f} mm/s"
+
+        return effective_pos, dir_text
 
     def _worker(self) -> None:
         import cv2
@@ -323,137 +406,285 @@ class WebcamHandSource(HandInputSource):
                 result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
                 hands = []
+                raw_landmarks_list = []
                 if result.hand_landmarks:
                     for lms in result.hand_landmarks:
                         pts = np.array([[lm.x, lm.y, lm.z] for lm in lms], dtype=float)
                         hands.append(_extract_hand(pts))
+                        raw_landmarks_list.append(pts)
 
-                if len(hands) >= 2:
-                    # Sort left-to-right across the mirrored screen:
-                    hands.sort(key=lambda item: item["center_x"])
-                    left_hand = hands[0]
-                    right_hand = hands[1]
+                is_dual = False
+                pos_gesture = StaticGesture.NONE
+                wrist_gesture = StaticGesture.NONE
 
-                    # Filter coordinates through 1-Euro filters to eliminate trembling
-                    filtered_palm = self._pos_filter_r.filter(right_hand["palm_3d"], now_t)
+                # Process detected hands (Decoupled Dual-Hand or Single-Hand)
+                if len(hands) >= 1:
+                    is_dual = (len(hands) >= 2)
+
+                    if is_dual:
+                        # Mirrored webcam convention:
+                        # Left side of screen (smaller center_x): Left hand -> Wrist orientation (P/R) & Gripper
+                        # Right side of screen (larger center_x): Right hand -> Arm position XYZ translation
+                        if hands[0]["center_x"] < hands[1]["center_x"]:
+                            hand_wrist = hands[0]
+                            hand_pos = hands[1]
+                            raw_wrist = raw_landmarks_list[0]
+                            raw_pos = raw_landmarks_list[1]
+                        else:
+                            hand_wrist = hands[1]
+                            hand_pos = hands[0]
+                            raw_wrist = raw_landmarks_list[1]
+                            raw_pos = raw_landmarks_list[0]
+                    else:
+                        hand_pos = hands[0]
+                        hand_wrist = hands[0]
+                        raw_pos = raw_landmarks_list[0]
+                        raw_wrist = raw_landmarks_list[0]
+
+                    # Filter position of Position Hand through anti-shiver 1-Euro filter
+                    filtered_palm = self._pos_filter_r.filter(hand_pos["palm_3d"], now_t)
+
+                    # Filter orientation and pinch from Wrist/Gripper Hand
                     filtered_angles = self._angle_filter.filter(
-                        np.array([left_hand["pitch"], left_hand["roll"]]), now_t
+                        np.array([hand_wrist["pitch"], hand_wrist["roll"]]), now_t
                     )
                     filtered_pinch = float(
-                        self._pinch_filter.filter(np.array([left_hand["pinch"]]), now_t)[0]
+                        self._pinch_filter.filter(np.array([hand_wrist["pinch"]]), now_t)[0]
                     )
 
+                    # Compute real velocity on position hand
+                    if self._last_calc_time is not None:
+                        dt = max(1e-4, now_t - self._last_calc_time)
+                        self._calculated_velocity = (filtered_palm - self._last_calc_pos) / dt
+                    self._last_calc_pos = filtered_palm.copy()
+                    self._last_calc_time = now_t
+
+                    # Landmark processing & gesture classification
+                    hand_data_pos = self.processor.process(
+                        raw_pos, (h, w), handedness=Handedness.RIGHT, timestamp=now_t
+                    )
+                    pos_gesture, pos_conf, _ = self.classifier.classify(hand_data_pos)
+
+                    if is_dual:
+                        hand_data_wrist = self.processor.process(
+                            raw_wrist, (h, w), handedness=Handedness.LEFT, timestamp=now_t
+                        )
+                        wrist_gesture, wrist_conf, _ = self.classifier.classify(hand_data_wrist)
+                    else:
+                        wrist_gesture = pos_gesture
+                        wrist_conf = pos_conf
+
+                    # Gesture resolution: Special commands from either hand, gripper from wrist hand
+                    if pos_gesture in (StaticGesture.V_SIGN, StaticGesture.CROSSED_FINGERS, StaticGesture.OK_SIGN, StaticGesture.THUMBS_UP, StaticGesture.THUMBS_DOWN):
+                        gesture = pos_gesture
+                        conf = pos_conf
+                    elif wrist_gesture in (StaticGesture.V_SIGN, StaticGesture.CROSSED_FINGERS, StaticGesture.OK_SIGN, StaticGesture.THUMBS_UP, StaticGesture.THUMBS_DOWN):
+                        gesture = wrist_gesture
+                        conf = wrist_conf
+                    elif wrist_gesture in (StaticGesture.OPEN_PALM, StaticGesture.CLOSED_FIST, StaticGesture.PINCH):
+                        gesture = wrist_gesture
+                        conf = wrist_conf
+                    else:
+                        gesture = pos_gesture if pos_gesture != StaticGesture.NONE else wrist_gesture
+                        conf = max(pos_conf, wrist_conf)
+
+                    self.active_gesture = gesture
+                    self.gesture_confidence = conf
+
+                    # 1. 5-SECOND BASE NEUTRAL CALIBRATION LOGIC
+                    if self.calibrating:
+                        if self.calib_last_time is not None:
+                            self.calib_elapsed += (now_t - self.calib_last_time)
+                        self.calib_last_time = now_t
+
+                        self.calib_samples_pos.append(filtered_palm)
+                        self.calib_samples_span.append(hand_pos["hand_span"])
+
+                        calib_progress = min(1.0, self.calib_elapsed / self.calibration_duration)
+                        remain = max(0.0, self.calibration_duration - self.calib_elapsed)
+
+                        if self.calib_elapsed >= self.calibration_duration:
+                            self.calibrated_origin = np.mean(self.calib_samples_pos, axis=0)
+                            self.calibrated_span = float(np.mean(self.calib_samples_span))
+                            self.calibrated = True
+                            self.calibrating = False
+                            self.current_mode = "STANDBY"
+                            self.active_movement_msg = "BASE LOCKED! SHOW OPEN PALM OR OK TO START"
+                        else:
+                            self.active_movement_msg = f"CALIBRATING BASE: {remain:.1f}s - HOLD HAND STEADY"
+
+                        effective_palm = filtered_palm.copy()
+                        calib_msg = self.active_movement_msg
+
+                    # 2. POST-CALIBRATION: MODES & FORCE DEADBAND
+                    else:
+                        calib_progress = 1.0
+                        if self.emergency_stop:
+                            self.current_mode = "E-STOP"
+                            self.active_movement_msg = "EMERGENCY STOPPED! PRESS SPACE TO RESET"
+                            effective_palm = self.calibrated_origin.copy()
+
+                        elif self.current_mode == "STANDBY":
+                            effective_palm = self.calibrated_origin.copy()
+                            # Explicit activation: Open Palm or OK Sign engages normal mode
+                            if gesture in (StaticGesture.OPEN_PALM, StaticGesture.OK_SIGN):
+                                self.current_mode = "NORMAL"
+                                self.active_movement_msg = "NORMAL MODE ENGAGED - ROBOT ACTIVE"
+                            else:
+                                self.active_movement_msg = "STANDBY MODE: SHOW OPEN PALM OR OK TO START"
+
+                        elif self.current_mode in ("NORMAL", "PRECISION"):
+                            # Gesture Mode Transitions:
+                            if gesture == StaticGesture.PINCH or filtered_pinch > 0.65:
+                                self.current_mode = "PRECISION"
+                            elif gesture == StaticGesture.THUMBS_DOWN:
+                                self.current_mode = "STANDBY"
+                                self.active_movement_msg = "PAUSED (STANDBY MODE)"
+                            elif gesture == StaticGesture.V_SIGN:
+                                if now_t - self.last_waypoint_saved_time > 1.5:
+                                    self.saved_waypoints.append(filtered_palm.copy())
+                                    self.last_waypoint_saved_time = now_t
+                                self.active_movement_msg = f"WAYPOINT #{len(self.saved_waypoints)} SAVED!"
+                            elif gesture == StaticGesture.CROSSED_FINGERS:
+                                effective_palm = self.calibrated_origin.copy()
+                                self.active_movement_msg = "HOME COMMAND: RETURNING TO CALIBRATED BASE"
+                            else:
+                                if self.current_mode == "PRECISION" and filtered_pinch < 0.35:
+                                    self.current_mode = "NORMAL"
+
+                            # Apply intentional force resistance and deadband
+                            effective_palm, move_text = self._apply_deadband_and_force_curve(filtered_palm)
+                            if self.current_mode == "PRECISION":
+                                # Scale down relative displacement by 4x for precision
+                                if self.calibrated_origin is not None:
+                                    disp = effective_palm - self.calibrated_origin
+                                    effective_palm = self.calibrated_origin + disp * 0.25
+                                self.active_movement_msg = f"PRECISION (25% SPEED) | {move_text}"
+                            elif gesture not in (StaticGesture.V_SIGN, StaticGesture.CROSSED_FINGERS):
+                                self.active_movement_msg = move_text
+
                     with self._lock:
-                        self._state.palm = filtered_palm
-                        self._state.grab = right_hand["grab"]
+                        self._state.palm = effective_palm
+                        self._state.grab = hand_pos["grab"]
                         self._state.pitch = float(filtered_angles[0])
                         self._state.roll = float(filtered_angles[1])
                         self._state.pinch = float(np.clip(filtered_pinch, 0.0, 1.0))
-                        self._state.dual_mode = True
+                        self._state.dual_mode = is_dual
+                        self._state.gesture = gesture.name
+                        self._state.confidence = conf
+                        self._state.active_message = self.active_movement_msg
+                        self._state.mode = self.current_mode
+                        self._state.calibrated = self.calibrated
+                        self._state.calibration_progress = calib_progress
+                        self._state.calibrated_origin = self.calibrated_origin
+                        self._state.emergency_stop = self.emergency_stop
+                        self._state.raw_velocity = self._calculated_velocity
 
+                    # Render preview HUD
                     if self.show_preview:
-                        # 1. Left Hand: Golden Orange Skeleton + Robotic Gripper Claw
-                        _draw_hand_skeleton(frame, left_hand["pts"], color=(0, 180, 255), thickness=2)
-                        _draw_robot_gripper_claw(frame, left_hand["thumb_tip"], left_hand["index_tip"], self._state.pinch)
-
-                        grip_label = "CLAMPED" if self._state.pinch > 0.7 else f"GRIPPER {int(self._state.pinch*100)}%"
-                        cv2.putText(
-                            frame,
-                            f"LEFT: {grip_label} (Roll {self._state.roll:.0f}deg)",
-                            (int(left_hand["wrist_px"][0] * w) - 50, int(left_hand["wrist_px"][1] * h) + 25),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.50,
-                            (0, 200, 255),
-                            2,
-                            cv2.LINE_AA,
+                        color = (0, 255, 120) if self.current_mode == "NORMAL" else (
+                            (0, 255, 255) if self.current_mode == "PRECISION" else (
+                                (0, 165, 255) if self.current_mode == "CALIBRATING" else (
+                                    (0, 0, 255) if self.current_mode == "E-STOP" else (200, 200, 200)
+                                )
+                            )
                         )
 
-                        # 2. Right Hand: Bright Cyan Skeleton + 3D Gimbal Crosshairs
-                        _draw_hand_skeleton(frame, right_hand["pts"], color=(255, 220, 0), thickness=2)
+                        if is_dual:
+                            # 1. Right Hand: Arm XYZ Position (Cyan)
+                            _draw_hand_skeleton(frame, hand_pos["pts"], color=(255, 200, 0), thickness=2)
+                            wx, wy = int(hand_pos["wrist_px"][0] * w), int(hand_pos["wrist_px"][1] * h)
+                            cv2.putText(frame, "RIGHT: POS (XYZ)", (max(10, wx - 65), max(20, wy - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 200, 0), 1, cv2.LINE_AA)
 
-                        r_cx, r_cy = int(right_hand["palm_center_px"][0] * w), int(right_hand["palm_center_px"][1] * h)
-                        cv2.circle(frame, (r_cx, r_cy), 18, (255, 220, 0), 2, cv2.LINE_AA)
-                        cv2.line(frame, (r_cx - 24, r_cy), (r_cx + 24, r_cy), (255, 220, 0), 1, cv2.LINE_AA)
-                        cv2.line(frame, (r_cx, r_cy - 24), (r_cx, r_cy + 24), (255, 220, 0), 1, cv2.LINE_AA)
-
-                        r_status = "PAUSE (fist)" if right_hand["grab"] > 0.5 else "ARM 3D"
-                        r_col = (0, 0, 255) if right_hand["grab"] > 0.5 else (255, 220, 0)
-                        cv2.putText(
-                            frame,
-                            f"RIGHT: {r_status}",
-                            (int(right_hand["wrist_px"][0] * w) - 50, int(right_hand["wrist_px"][1] * h) + 25),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.50,
-                            r_col,
-                            2,
-                            cv2.LINE_AA,
-                        )
-
-                elif len(hands) == 1:
-                    single = hands[0]
-                    filtered_palm = self._pos_filter_r.filter(single["palm_3d"], now_t)
-                    filtered_angles = self._angle_filter.filter(
-                        np.array([single["pitch"], single["roll"]]), now_t
-                    )
-                    filtered_pinch = float(
-                        self._pinch_filter.filter(np.array([single["pinch"]]), now_t)[0]
-                    )
-
-                    with self._lock:
-                        self._state.palm = filtered_palm
-                        self._state.grab = single["grab"]
-                        self._state.pitch = float(filtered_angles[0])
-                        self._state.roll = float(filtered_angles[1])
-                        self._state.pinch = float(np.clip(filtered_pinch, 0.0, 1.0))
-                        self._state.dual_mode = False
-
-                    if self.show_preview:
-                        _draw_hand_skeleton(frame, single["pts"], color=(0, 255, 120), thickness=2)
-                        _draw_robot_gripper_claw(frame, single["thumb_tip"], single["index_tip"], self._state.pinch)
-                        cv2.putText(
-                            frame,
-                            f"SINGLE HAND: Pinch {int(self._state.pinch*100)}%",
-                            (int(single["wrist_px"][0] * w) - 40, int(single["wrist_px"][1] * h) + 25),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.50,
-                            (0, 255, 120),
-                            2,
-                            cv2.LINE_AA,
-                        )
+                            # 2. Left Hand: Wrist Orientation & Gripper (Orange)
+                            _draw_hand_skeleton(frame, hand_wrist["pts"], color=(0, 140, 255), thickness=2)
+                            _draw_robot_gripper_claw(frame, hand_wrist["thumb_tip"], hand_wrist["index_tip"], self._state.pinch)
+                            wwx, wwy = int(hand_wrist["wrist_px"][0] * w), int(hand_wrist["wrist_px"][1] * h)
+                            cv2.putText(frame, "LEFT: WRIST & GRIPPER", (max(10, wwx - 75), max(20, wwy - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 165, 255), 1, cv2.LINE_AA)
+                        else:
+                            # Single Hand All-In-One
+                            _draw_hand_skeleton(frame, hand_pos["pts"], color=color, thickness=2)
+                            _draw_robot_gripper_claw(frame, hand_pos["thumb_tip"], hand_pos["index_tip"], self._state.pinch)
+                            wx, wy = int(hand_pos["wrist_px"][0] * w), int(hand_pos["wrist_px"][1] * h)
+                            cv2.putText(frame, "1-HAND ALL-IN-ONE", (max(10, wx - 65), max(20, wy - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
 
                 else:
+                    # Hand not in view: pause calibration timer
+                    self.calib_last_time = None
                     with self._lock:
                         self._state.palm = None
                         self._state.grab = 0.0
                         self._state.dual_mode = False
+                        self._state.gesture = "NONE"
+                        if self.calibrating:
+                            self.active_movement_msg = "HAND LOST! RETURN TO CAMERA TO CONTINUE CALIBRATION"
+                        else:
+                            self.active_movement_msg = "NO HAND DETECTED (SAFE HOLD)"
+                        self._state.active_message = self.active_movement_msg
 
+                # 3. ON-SCREEN HUD OVERLAY RENDERING
                 if self.show_preview:
-                    if self._state.dual_mode:
-                        mode_str = "DUAL-HAND MODE [Right: 3D Pos | Left: Wrist + Gripper]"
-                        mode_col = (0, 255, 255)
-                    elif self._state.palm is not None:
-                        mode_str = "SINGLE-HAND MODE (Raise other hand for dual mode)"
-                        mode_col = (0, 255, 120)
+                    # A. Top status bar
+                    cv2.rectangle(frame, (0, 0), (w, 42), (20, 20, 20), -1)
+                    cv2.line(frame, (0, 42), (w, 42), (60, 60, 60), 1)
+
+                    mode_colors = {
+                        "CALIBRATING": (0, 165, 255),
+                        "STANDBY": (0, 220, 255),
+                        "NORMAL": (0, 255, 120),
+                        "PRECISION": (255, 255, 0),
+                        "E-STOP": (0, 0, 255),
+                    }
+                    mode_c = mode_colors.get(self.current_mode, (200, 200, 200))
+                    if is_dual:
+                        cv2.putText(frame, f"MODE: {self.current_mode} [DUAL-HAND]", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.58, mode_c, 2, cv2.LINE_AA)
+                        pos_str = pos_gesture.value if hasattr(pos_gesture, "value") else str(pos_gesture)
+                        wrist_str = wrist_gesture.value if hasattr(wrist_gesture, "value") else str(wrist_gesture)
+                        cv2.putText(frame, f"R(Pos): {pos_str} | L(Grip): {wrist_str}", (300, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
                     else:
-                        mode_str = "NO HAND IN VIEW (Raise hand in front of webcam)"
-                        mode_col = (0, 0, 255)
+                        tag = " [1-HAND]" if len(hands) == 1 else ""
+                        cv2.putText(frame, f"MODE: {self.current_mode}{tag}", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, mode_c, 2, cv2.LINE_AA)
+                        g_name = self.active_gesture.value if hasattr(self.active_gesture, "value") else str(self.active_gesture)
+                        cv2.putText(frame, f"Gesture: {g_name}", (270, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
 
-                    cv2.rectangle(frame, (0, 0), (w, 38), (20, 20, 20), -1)
-                    cv2.putText(frame, mode_str, (12, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.58, mode_col, 2, cv2.LINE_AA)
+                    # B. 5-Second Calibration Progress Bar
+                    if self.calibrating:
+                        cal_w = w - 40
+                        cal_x = 20
+                        cal_y = 65
+                        prog = min(1.0, self.calib_elapsed / self.calibration_duration)
+                        cv2.rectangle(frame, (cal_x, cal_y), (cal_x + cal_w, cal_y + 16), (40, 40, 40), -1)
+                        fill_w = int(cal_w * prog)
+                        cv2.rectangle(frame, (cal_x, cal_y), (cal_x + fill_w, cal_y + 16), (0, 165, 255), -1)
+                        cv2.rectangle(frame, (cal_x, cal_y), (cal_x + cal_w, cal_y + 16), (255, 255, 255), 1)
+                        rem = max(0.0, self.calibration_duration - self.calib_elapsed)
+                        cv2.putText(frame, f"CALIBRATING NEUTRAL BASE: {rem:.1f}s REMAINING ({int(prog*100)}%)", (cal_x, cal_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 200, 255), 1, cv2.LINE_AA)
 
-                    bar_w = 120
-                    bar_h = 10
-                    bx, by = 15, h - 20
-                    cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bar_h), (50, 50, 50), -1)
-                    fill_w = int(bar_w * self._state.pinch)
-                    bar_col = (0, 0, 255) if self._state.pinch > 0.7 else (0, 220, 255)
-                    cv2.rectangle(frame, (bx, by), (bx + fill_w, by + bar_h), bar_col, -1)
-                    cv2.putText(frame, f"Gripper: {int(self._state.pinch * 100)}%", (bx, by - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+                    # C. Real-Time Movement Banner (Center Bottom)
+                    by = h - 45
+                    cv2.rectangle(frame, (10, by - 26), (w - 10, by + 12), (15, 15, 15), -1)
+                    banner_color = (0, 255, 255) if "MOVING" in self.active_movement_msg else (
+                        (0, 255, 120) if "ACTIVE" in self.active_movement_msg or "ENGAGED" in self.active_movement_msg else (
+                            (0, 0, 255) if "STOP" in self.active_movement_msg or "LOST" in self.active_movement_msg else (255, 255, 255)
+                        )
+                    )
+                    cv2.rectangle(frame, (10, by - 26), (w - 10, by + 12), banner_color, 2)
+                    cv2.putText(frame, self.active_movement_msg, (20, by - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.60, banner_color, 2, cv2.LINE_AA)
 
-                    cv2.imshow("SO-101 Vision Hand Tracker", frame)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                    # D. Gripper Gauge & Instructions
+                    grip_pct = int(self._state.pinch * 100)
+                    cv2.putText(frame, f"Gripper: {grip_pct}%", (14, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+                    cv2.putText(frame, "[C] Recalibrate | [Space] E-Stop | [Q] Exit", (w - 310, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1, cv2.LINE_AA)
+
+                    cv2.imshow("SO-101 Vision Hand Controller", frame)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q"):
                         self._running = False
                         break
+                    elif key == ord("c"):
+                        self.reset_calibration()
+                    elif key == ord(" "):
+                        self.toggle_emergency_stop()
 
         cap.release()
         if self.show_preview:

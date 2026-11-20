@@ -86,6 +86,18 @@ class TeleopController:
         self.fist_down: bool = False
         self.grip_locked: bool = False
 
+        # Operating mode: STANDBY, NORMAL, PRECISION, E-STOP
+        self.mode: str = "NORMAL"
+        self.emergency_stop: bool = False
+        self.precision_scale: float = 0.25
+
+        # Waypoint recording & home pose
+        self.saved_waypoints: list = []
+        self.last_waypoint_time: float = 0.0
+        self.home_target: Optional[np.ndarray] = None
+        self.home_joints: Dict[str, float] = {}
+        self.home_gripper: float = grip_open
+
     def initialize(self) -> None:
         """Connect/sync initial pose and query safety limits from robot."""
         self.robot.tune_servos()
@@ -102,6 +114,35 @@ class TeleopController:
         self.sent = {j: obs[f"{j}.pos"] for j in ARM_JOINTS}
         self.grip = obs.get("gripper.pos", self.grip_open)
 
+        # Baseline home pose for crossed-fingers return
+        self.home_target = self.ik_data.mocap_pos[0].copy()
+        self.home_joints = self.sent.copy()
+        self.home_gripper = self.grip
+
+    def reset_emergency_stop(self) -> None:
+        """Reset emergency stop state to STANDBY."""
+        self.emergency_stop = False
+        self.mode = "STANDBY"
+
+    def toggle_emergency_stop(self) -> bool:
+        """Toggle emergency stop interlock."""
+        self.emergency_stop = not self.emergency_stop
+        if self.emergency_stop:
+            self.mode = "E-STOP"
+            self.anchor_hand = None
+            self.grip_locked = True
+        else:
+            self.mode = "STANDBY"
+        return self.emergency_stop
+
+    def get_waypoints(self) -> list:
+        """Return recorded waypoints list."""
+        return list(self.saved_waypoints)
+
+    def clear_waypoints(self) -> None:
+        """Clear recorded waypoints."""
+        self.saved_waypoints.clear()
+
     def step(self, hand: HandState) -> Dict[str, Any]:
         """Execute one teleop control cycle given the current HandState."""
         palm = hand.palm
@@ -110,6 +151,92 @@ class TeleopController:
         roll = hand.roll
         grab = hand.grab
 
+        g_name = hand.gesture.name if hasattr(hand.gesture, "name") else str(hand.gesture or "NONE")
+        now_t = time.time()
+
+        # 1. EMERGENCY STOP CHECK (Independent safety interlock)
+        if hand.emergency_stop or self.emergency_stop:
+            self.emergency_stop = True
+            self.mode = "E-STOP"
+            self.anchor_hand = None
+            self.grip_locked = True
+            status = "EMERGENCY STOPPED (Hold Space/Reset)"
+
+            action = {f"{j}.pos": v for j, v in self.sent.items()}
+            action["gripper.pos"] = self.grip
+            self.robot.send_action(action)
+            if isinstance(self.robot, SimRobotBackend):
+                self.robot.set_mocap_target(self.ik_data.mocap_pos[0])
+
+            return {
+                "status": status,
+                "ik_err_mm": 0.0,
+                "action": action,
+                "target": self.ik_data.mocap_pos[0].copy(),
+                "mode": self.mode,
+                "gesture": g_name,
+                "waypoints_count": len(self.saved_waypoints),
+            }
+
+        # 2. CALIBRATION LOCK: Arm holds resting home pose until 5s base calibration locks
+        if hand.mode == "CALIBRATING":
+            self.mode = "CALIBRATING"
+            self.anchor_hand = None
+            self.grip_locked = True
+            status = f"CALIBRATING NEUTRAL BASE: {int(hand.calibration_progress * 100)}%"
+
+            action = {f"{j}.pos": v for j, v in self.sent.items()}
+            action["gripper.pos"] = self.grip
+            self.robot.send_action(action)
+            if isinstance(self.robot, SimRobotBackend):
+                self.robot.set_mocap_target(self.ik_data.mocap_pos[0])
+
+            return {
+                "status": status,
+                "ik_err_mm": 0.0,
+                "action": action,
+                "target": self.ik_data.mocap_pos[0].copy(),
+                "mode": self.mode,
+                "gesture": g_name,
+                "waypoints_count": len(self.saved_waypoints),
+            }
+
+        # 3. SPECIAL GESTURE COMMANDS
+        status_prefix = ""
+        # V-Sign: Save current waypoint
+        if g_name in ("V_SIGN", "PEACE") or g_name.endswith(".V_SIGN"):
+            if now_t - self.last_waypoint_time > 1.2:
+                wp = {
+                    "index": len(self.saved_waypoints) + 1,
+                    "target": self.ik_data.mocap_pos[0].copy().tolist(),
+                    "joints": self.sent.copy(),
+                    "gripper": self.grip,
+                    "timestamp": now_t,
+                }
+                self.saved_waypoints.append(wp)
+                self.last_waypoint_time = now_t
+            status_prefix = f"[WAYPOINT #{len(self.saved_waypoints)} SAVED] "
+
+        # Crossed Fingers: Return to home position
+        elif g_name in ("CROSSED_FINGERS",) or g_name.endswith(".CROSSED_FINGERS"):
+            if self.home_target is not None:
+                self.ik_data.mocap_pos[0] += self.smooth * (self.home_target - self.ik_data.mocap_pos[0])
+            self.anchor_hand = None
+            status_prefix = "[RETURNING HOME] "
+
+        # OK Sign / Thumbs Up: Activate from Standby / Resume Paused
+        if g_name in ("OK_SIGN", "THUMBS_UP") or g_name.endswith(".OK_SIGN") or g_name.endswith(".THUMBS_UP"):
+            self.paused = False
+            if self.mode == "STANDBY":
+                self.mode = "NORMAL"
+
+        # Thumbs Down: Pause into Standby
+        if g_name in ("THUMBS_DOWN",) or g_name.endswith(".THUMBS_DOWN"):
+            self.paused = True
+            self.mode = "STANDBY"
+            self.anchor_hand = None
+
+        # Fist toggle clutching (for backward compatibility)
         if palm is not None:
             if not self.fist_down and grab > 0.9:
                 self.fist_down = True
@@ -118,11 +245,29 @@ class TeleopController:
             elif self.fist_down and grab < 0.5:
                 self.fist_down = False
 
-        if palm is None or self.paused or grab > 0.6:
+        # 4. CONTROL MODES & TRACKING LOSS HANDLING
+        is_standby = (self.mode == "STANDBY" or hand.mode == "STANDBY") and not (
+            g_name in ("OPEN_PALM", "OK_SIGN", "THUMBS_UP") or (palm is not None and not self.paused and hand.mode == "NORMAL")
+        )
+
+        if palm is None or self.paused or grab > 0.6 or is_standby:
             self.anchor_hand = None
             self.grip_locked = True
-            status = "PAUSED (fist to resume)" if self.paused else "holding"
+            if self.paused:
+                status = status_prefix + "PAUSED (fist to resume)"
+            elif is_standby:
+                status = status_prefix + "STANDBY (Show Open Palm or OK to start)"
+            else:
+                status = status_prefix + "holding"
         else:
+            # Active tracking: NORMAL or PRECISION mode
+            if hand.mode == "PRECISION" or g_name in ("PINCH",) or g_name.endswith(".PINCH") or pinch > 0.65:
+                self.mode = "PRECISION"
+                eff_scale = self.scale * self.precision_scale
+            else:
+                self.mode = "NORMAL"
+                eff_scale = self.scale
+
             if self.anchor_hand is None:
                 self.anchor_hand = palm.copy()
                 self.anchor_ball = self.ik_data.mocap_pos[0].copy()
@@ -131,12 +276,12 @@ class TeleopController:
                 self.anchor_flex = now["wrist_flex.pos"]
                 self.anchor_wroll = now["wrist_roll.pos"]
 
-            raw = self.anchor_ball + self.scale * leap_to_robot(palm - self.anchor_hand)
+            raw = self.anchor_ball + eff_scale * leap_to_robot(palm - self.anchor_hand)
             goal = self.reach.clamp(raw)
             self.anchor_ball += goal - raw  # slide anchor when clamped at boundary
             self.ik_data.mocap_pos[0] += self.smooth * (goal - self.ik_data.mocap_pos[0])
 
-            # Absolute orientation tracking: hand upright (0 deg) always resets robot wrist to 0 deg
+            # Absolute orientation tracking: hand upright (0 deg) resets robot wrist to 0 deg
             flex_goal = float(np.clip(self.wrist_gain * pitch, *self.flex_lim))
             roll_goal = float(np.clip(self.roll_gain * roll, *self.roll_lim))
 
@@ -147,14 +292,26 @@ class TeleopController:
                 real_to_sim(roll_goal, "wrist_roll") - self.ik_data.qpos[self.qadr[4]]
             )
 
-            target_grip = self.grip_open + pinch * (self.grip_closed - self.grip_open)
+            # Gripper mapping:
+            # Dual-hand: Left hand controls gripper via OPEN_PALM, CLOSED_FIST, or pinch
+            # Single-hand: same hand controls XYZ, wrist, and gripper
+            if g_name in ("OPEN_PALM",) or g_name.endswith(".OPEN_PALM"):
+                target_grip = self.grip_open
+            elif g_name in ("CLOSED_FIST", "FIST") or g_name.endswith(".CLOSED_FIST"):
+                target_grip = self.grip_closed
+            elif not hand.dual_mode and grab > 0.8:
+                target_grip = self.grip_closed
+            else:
+                target_grip = self.grip_open + pinch * (self.grip_closed - self.grip_open)
+
             if self.grip_locked and target_grip <= self.grip + 2.0:
                 self.grip_locked = False
             if not self.grip_locked:
                 self.grip += self.smooth * (target_grip - self.grip)
 
             lock_msg = " | GRIP LOCKED" if self.grip_locked else ""
-            status = f"pinch {pinch:.2f} pitch {pitch:5.0f} roll {roll:5.0f}{lock_msg}"
+            mode_prefix = f"[{self.mode} | 2-HANDS] " if hand.dual_mode else (f"[{self.mode}] " if self.mode != "NORMAL" else "")
+            status = f"{status_prefix}{mode_prefix}pinch {pinch:.2f} pitch {pitch:5.0f} roll {roll:5.0f}{lock_msg}"
 
         self.ik_data.qpos[self.grip_adr] = self.grip_lo + (self.grip / 100.0) * (
             self.grip_hi - self.grip_lo
@@ -178,6 +335,9 @@ class TeleopController:
             "ik_err_mm": ik_err * 1000.0,
             "action": action,
             "target": self.ik_data.mocap_pos[0].copy(),
+            "mode": self.mode,
+            "gesture": g_name,
+            "waypoints_count": len(self.saved_waypoints),
         }
 
 

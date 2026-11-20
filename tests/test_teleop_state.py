@@ -115,3 +115,186 @@ def test_rate_limiting_and_wrist_limits():
     assert FLEX_LIM[0] - 1.0 <= ctrl.sent["wrist_flex"] <= FLEX_LIM[1] + 1.0
     robot.disconnect()
 
+
+def test_emergency_stop_locks_motion():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+
+    initial_target = ctrl.ik_data.mocap_pos[0].copy()
+
+    # Step with emergency_stop=True
+    hand = HandState(palm=np.array([0.2, 0.3, 0.1]), emergency_stop=True)
+    info = ctrl.step(hand)
+
+    assert info["mode"] == "E-STOP"
+    assert "EMERGENCY STOPPED" in info["status"]
+    assert np.allclose(ctrl.ik_data.mocap_pos[0], initial_target)
+
+    # Further movement attempts without clearing E-stop remain blocked
+    hand2 = HandState(palm=np.array([0.4, 0.5, 0.3]), emergency_stop=False)
+    info2 = ctrl.step(hand2)
+    assert info2["mode"] == "E-STOP"
+    assert np.allclose(ctrl.ik_data.mocap_pos[0], initial_target)
+
+    # Resetting E-stop allows control again
+    ctrl.reset_emergency_stop()
+    assert ctrl.mode == "STANDBY"
+    robot.disconnect()
+
+
+def test_calibrating_phase_locks_motion():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+
+    initial_target = ctrl.ik_data.mocap_pos[0].copy()
+
+    # Hand moves around while mode is CALIBRATING
+    hand = HandState(palm=np.array([0.15, 0.25, 0.05]), mode="CALIBRATING", calibration_progress=0.4)
+    info = ctrl.step(hand)
+
+    assert info["mode"] == "CALIBRATING"
+    assert "CALIBRATING NEUTRAL BASE" in info["status"]
+    assert np.allclose(ctrl.ik_data.mocap_pos[0], initial_target)
+    robot.disconnect()
+
+
+def test_standby_requires_explicit_activation():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+    ctrl.mode = "STANDBY"
+
+    initial_target = ctrl.ik_data.mocap_pos[0].copy()
+
+    # Moving hand in STANDBY without activation does not move robot
+    hand = HandState(palm=np.array([0.2, 0.25, 0.05]), mode="STANDBY", gesture="NONE")
+    info = ctrl.step(hand)
+    assert "STANDBY" in info["status"]
+    assert np.allclose(ctrl.ik_data.mocap_pos[0], initial_target)
+
+    # Show OK_SIGN or OPEN_PALM to activate
+    hand_activate = HandState(palm=np.array([0.2, 0.25, 0.05]), mode="STANDBY", gesture="OK_SIGN")
+    info_act = ctrl.step(hand_activate)
+    assert ctrl.mode == "NORMAL"
+    robot.disconnect()
+
+
+def test_precision_mode_sensitivity_reduction():
+    robot = SimRobotBackend()
+    robot.connect()
+
+    # 1. Normal mode movement
+    ctrl_norm = TeleopController(robot)
+    ctrl_norm.initialize()
+    ctrl_norm.step(HandState(palm=np.array([0.0, 0.2, 0.0]), mode="NORMAL"))
+    info_norm = ctrl_norm.step(HandState(palm=np.array([0.0, 0.2, 0.1]), mode="NORMAL"))
+    disp_norm = np.linalg.norm(info_norm["target"] - ctrl_norm.home_target)
+
+    # 2. Precision mode movement with identical hand displacement
+    ctrl_prec = TeleopController(robot)
+    ctrl_prec.initialize()
+    ctrl_prec.step(HandState(palm=np.array([0.0, 0.2, 0.0]), mode="PRECISION"))
+    info_prec = ctrl_prec.step(HandState(palm=np.array([0.0, 0.2, 0.1]), mode="PRECISION"))
+    disp_prec = np.linalg.norm(info_prec["target"] - ctrl_prec.home_target)
+
+    # Precision mode displacement must be significantly smaller (around 25% of normal)
+    assert disp_prec < 0.5 * disp_norm
+    robot.disconnect()
+
+
+def test_waypoint_saving_v_sign():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+
+    # Anchor and move
+    ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0])))
+    ctrl.step(HandState(palm=np.array([0.05, 0.2, 0.02]), gesture="V_SIGN"))
+
+    waypoints = ctrl.get_waypoints()
+    assert len(waypoints) == 1
+    assert "target" in waypoints[0]
+    assert "joints" in waypoints[0]
+    assert waypoints[0]["index"] == 1
+    robot.disconnect()
+
+
+def test_crossed_fingers_returns_home():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+
+    # Move away from home
+    ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0])))
+    for _ in range(10):
+        ctrl.step(HandState(palm=np.array([0.1, 0.2, 0.08])))
+    displaced_target = ctrl.ik_data.mocap_pos[0].copy()
+    assert not np.allclose(displaced_target, ctrl.home_target)
+
+    # Gesture CROSSED_FINGERS: target moves back toward home
+    for _ in range(20):
+        ctrl.step(HandState(palm=np.array([0.1, 0.2, 0.08]), gesture="CROSSED_FINGERS"))
+
+    new_target = ctrl.ik_data.mocap_pos[0].copy()
+    assert np.linalg.norm(new_target - ctrl.home_target) < np.linalg.norm(displaced_target - ctrl.home_target)
+    robot.disconnect()
+
+
+def test_gripper_gestures():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+
+    # Anchor
+    ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0])))
+
+    # Fist closes gripper
+    for _ in range(30):
+        ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), gesture="CLOSED_FIST"))
+    assert ctrl.grip < 15.0
+
+    # Open palm opens gripper
+    for _ in range(30):
+        ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), gesture="OPEN_PALM"))
+    assert ctrl.grip > 40.0
+    robot.disconnect()
+
+
+def test_two_hand_decoupled_control():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+
+    # Anchor frame
+    ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), dual_mode=True))
+
+    # Move right hand forward (+Z in Leap -> +X in Robot)
+    # While left hand tilts wrist pitch +30 deg and pinches gripper to 0.7
+    for _ in range(20):
+        info = ctrl.step(HandState(
+            palm=np.array([0.0, 0.2, 0.08]),
+            pitch=30.0,
+            roll=-15.0,
+            pinch=0.7,
+            dual_mode=True,
+        ))
+
+    # Target translated forward
+    assert info["target"][0] > ctrl.home_target[0]
+    # Wrist flex tilted towards pitch goal
+    assert ctrl.sent["wrist_flex"] < -5.0  # WRIST_GAIN is -1.0
+    # Status indicates 2-HANDS active
+    assert "2-HANDS" in info["status"]
+    robot.disconnect()
+
+
+

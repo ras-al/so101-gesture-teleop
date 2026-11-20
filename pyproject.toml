@@ -29,10 +29,12 @@ so101-goto-ik = "so101_teleop.demos.goto_ik:main"
 so101-visuals = "so101_teleop.demos.visuals:main"
 so101-wave = "so101_teleop.demos.wave:main"
 so101-mirror = "so101_teleop.demos.mirror:main"
+so101-gesture-ros2 = "so101_teleop.ros2.gesture_controller_node:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-p no:launch_testing -p no:launch_testing_ros_pytest_entrypoint"
+testpaths = ["tests", "gesture_recognition/tests"]
+pythonpath = ["."]
+addopts = "-p no:launch_testing -p no:launch_ros"
