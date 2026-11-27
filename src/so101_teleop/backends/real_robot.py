@@ -1,6 +1,7 @@
 """Physical Hardware Backend wrapping LeRobot SOFollower."""
 
 from typing import Dict, Tuple
+
 from so101_teleop.backends.base import RobotBackend
 from so101_teleop.config import (
     ALL_JOINTS,

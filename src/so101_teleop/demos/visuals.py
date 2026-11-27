@@ -2,14 +2,14 @@
 
 import argparse
 import time
-import numpy as np
+
 import mujoco
 import mujoco.viewer
+import numpy as np
 
-from so101_teleop.config import ARM_JOINTS, CALIBRATION_ID, DEFAULT_PORT
 from so101_teleop.backends.sim_robot import SimRobotBackend
+from so101_teleop.config import ARM_JOINTS, CALIBRATION_ID, DEFAULT_PORT
 from so101_teleop.ik import load_so101_model
-
 
 TIP_OFFSET = np.array([0.0, 0.0, -0.10])  # in gripper frame
 

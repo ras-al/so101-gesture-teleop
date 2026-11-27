@@ -1,7 +1,8 @@
 """Hand 3D orientation estimation (pitch, roll, yaw, and palm normal vector)."""
 
 import numpy as np
-from gesture_recognition.gesture_definitions import HandOrientationData, Handedness
+
+from gesture_recognition.gesture_definitions import Handedness, HandOrientationData
 
 
 def calculate_hand_orientation(landmarks: np.ndarray, handedness: Handedness) -> HandOrientationData:

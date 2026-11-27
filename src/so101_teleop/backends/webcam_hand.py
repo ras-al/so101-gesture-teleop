@@ -5,40 +5,43 @@ Features:
       * Analyzes resting hand position and span for 5.0 seconds on startup (or on 'c' key).
       * Displays an on-screen animated progress countdown bar.
       * Locks calibrated baseline (X0, Y0, Z0) as the reference frame before teleop engages.
-  - INTENTIONAL RESISTANCE & ANTI-SHIVER DEADZONE ("Strong Force Like Real 3D"):
-      * Dual 1-Euro adaptive low-pass filter eliminates tremors when resting.
-      * 2.5 cm radial deadband filters out subtle physiological twitching.
-      * Non-linear power resistance curve requires deliberate displacement to move the arm.
+  - SMOOTH, LOW-LAG TRACKING:
+      * 1-Euro adaptive low-pass filter tuned for these units: heavy smoothing when the
+        hand is still, near-zero lag when it moves.
+      * Small backlash filter (a few mm) removes resting jitter anywhere in the workspace
+        without the "sticky then jumpy" feel of a dead zone around the start position.
+      * Depth from apparent hand size uses the larger of palm length/width, so tilting
+        or turning the hand doesn't push the arm forward/back.
+      * Fist detection with hysteresis and debounced gestures, so modes don't flicker.
   - LIVE ON-SCREEN MOVEMENT MESSAGING & TELEMETRY HUD:
       * Prominent directional action banners (e.g. "--> MOVING RIGHT: 45 mm/s | TARGET: +X").
       * Full skeletal wireframe with 2-jaw robotic gripper lines and clamping gauge.
       * Real-time mode badges: CALIBRATING, STANDBY, NORMAL, PRECISION, EMERGENCY STOP.
   - 3-MODE GESTURE STATE MACHINE & SPECIAL ROBOTIC COMMANDS:
       * STANDBY: Safely holds position until confirmed by Open Palm or OK sign.
-      * NORMAL: Hand displacement controls robot end effector. Palm opens gripper, Fist closes.
-      * PRECISION: Triggered by Pinch (thumb+index). Reduces movement speed to 25% for fine control.
+      * NORMAL: Hand displacement controls the gripper. Pinch closes it, fist = clutch/hold.
+      * PRECISION: Toggled with the 'p' key. Reduces movement speed to 25% for fine control.
       * Special Gestures: V-Sign (save waypoint), OK Sign (confirm), Thumbs Up (resume),
         Thumbs Down (pause/hold), Crossed Fingers (return home).
       * Independent software Emergency Stop (Spacebar / ESC).
 """
 
 import os
-from pathlib import Path
 import threading
 import time
-from typing import Optional, Dict, Any, List, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
 
-from so101_teleop.backends.base import HandInputSource, HandState
+from gesture_recognition.gesture_classifier import GestureClassifier
 from gesture_recognition.gesture_definitions import (
-    FingerName,
     Handedness,
     StaticGesture,
-    DynamicGesture,
 )
-from gesture_recognition.gesture_classifier import GestureClassifier
 from gesture_recognition.landmark_processor import LandmarkProcessor, OneEuroFilter
-
+from so101_teleop.backends.base import HandInputSource, HandState
+from so101_teleop.config import RATE_DEADZONE, RATE_FULLSCALE
 
 MODEL_PATH = str(Path(__file__).resolve().parent.parent.parent.parent / "models" / "hand_landmarker.task")
 
@@ -59,6 +62,30 @@ HAND_CONNECTIONS: List[Tuple[int, int]] = [
 ]
 
 
+# Fist hysteresis on fingertip curl ratio (open hand ~1.8, fist ~1.0)
+FIST_ENTER_CURL = 1.15
+FIST_EXIT_CURL = 1.35
+
+# Hand pitch/roll are measured relative to the calibrated resting hand, and small
+# tilts inside this band are ignored (hands naturally tilt as they move around).
+ORIENT_DEADZONE_DEG = 12.0
+
+# A second hand must be seen (or gone) this long before 1<->2-hand mode switches,
+# so a flickering detection can't swap which hand drives the arm.
+DUAL_SWITCH_S = 0.3
+
+# Gestures must be held this long before they act (seconds)
+GESTURE_HOLD_S = 0.15
+COMMAND_GESTURE_HOLD_S = 0.45
+_COMMAND_GESTURES = (
+    StaticGesture.V_SIGN,
+    StaticGesture.CROSSED_FINGERS,
+    StaticGesture.OK_SIGN,
+    StaticGesture.THUMBS_UP,
+    StaticGesture.THUMBS_DOWN,
+)
+
+
 def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
     """Extract kinematic and gesture properties from complete hand structure."""
     wrist = pts[0]
@@ -73,12 +100,17 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
     pinky_tip = pts[20]
 
     # Rigid core of the complete hand (wrist + 5 MCP base knuckles)
-    core_landmarks = pts[[0, 2, 5, 9, 13, 17]]
+    # Wrist + 4 finger knuckles. The thumb is excluded so pinching (closing the
+    # gripper) doesn't shift the hand center and nudge the arm at the worst moment.
+    core_landmarks = pts[[0, 5, 9, 13, 17]]
     hand_center = np.mean(core_landmarks, axis=0)
 
-    # Hand span (distance from wrist to middle knuckle)
-    hand_span = float(np.linalg.norm(middle_mcp[:2] - wrist[:2]))
-    hand_span = max(1e-4, hand_span)
+    # Apparent hand size -> depth. Palm length (wrist -> middle knuckle) shrinks when the
+    # hand pitches, palm width (index -> pinky knuckle) shrinks when it yaws; the larger
+    # of the two stays steady under either rotation. 1.25 ~= length / width of a palm.
+    palm_len = float(np.linalg.norm(middle_mcp[:2] - wrist[:2]))
+    palm_wid = float(np.linalg.norm(index_mcp[:2] - pinky_mcp[:2]))
+    hand_span = max(1e-4, palm_len, 1.25 * palm_wid)
 
     # Normalized camera coordinates centered at (0.5, 0.5)
     x_norm = (hand_center[0] - 0.5) * 2.2
@@ -123,7 +155,7 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
         np.linalg.norm(pinky_mcp - wrist),
     ]
     avg_curl = float(np.mean([t / max(1e-4, m) for t, m in zip(tip_dists, mcp_dists)]))
-    grab = 1.0 if avg_curl < 1.15 else 0.0
+    grab = 1.0 if avg_curl < FIST_ENTER_CURL else 0.0
 
     return {
         "palm_3d": palm_3d,
@@ -131,6 +163,7 @@ def _extract_hand(pts: np.ndarray) -> Dict[str, Any]:
         "pitch": pitch,
         "roll": roll,
         "grab": grab,
+        "curl": avg_curl,
         "pts": pts,
         "center_x": hand_center[0],
         "wrist_px": wrist[:2],
@@ -202,8 +235,10 @@ class WebcamHandSource(HandInputSource):
         show_preview: bool = True,
         mirror: bool = True,
         calibration_duration: float = 5.0,
-        deadzone_radius: float = 0.025,
-        force_exponent: float = 1.6,
+        deadzone_radius: float = 0.0,
+        force_exponent: float = 1.0,
+        backlash: float = 0.004,
+        control_mode: str = "position",
     ):
         self.camera_id = camera_id
         self.model_path = model_path or MODEL_PATH
@@ -212,17 +247,42 @@ class WebcamHandSource(HandInputSource):
         self.calibration_duration = calibration_duration
         self.deadzone_radius = deadzone_radius
         self.force_exponent = force_exponent
+        self.backlash = backlash
+        # Only changes the on-screen guidance; the controller does the actual mapping
+        self.control_mode = control_mode
 
         self._lock = threading.Lock()
         self._state = HandState()
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
-        # Anti-shiver 1-Euro adaptive filters
-        self._pos_filter_r = OneEuroFilter(min_cutoff=0.8, beta=0.015)
-        self._pos_filter_l = OneEuroFilter(min_cutoff=0.8, beta=0.015)
-        self._angle_filter = OneEuroFilter(min_cutoff=1.0, beta=0.02)
-        self._pinch_filter = OneEuroFilter(min_cutoff=1.2, beta=0.02)
+        # 1-Euro adaptive filters. beta must match the signal's units: positions here
+        # move ~0.1-0.5 units/s, so beta ~8 lifts the cutoff to 2-5 Hz while moving
+        # (low lag) and leaves it at min_cutoff when still (no jitter).
+        self._pos_filter_r = OneEuroFilter(min_cutoff=0.7, beta=8.0)
+        self._angle_filter = OneEuroFilter(min_cutoff=0.8, beta=0.03)
+        self._pinch_filter = OneEuroFilter(min_cutoff=2.0, beta=0.5)
+
+        # Backlash filter output, hand-count of the last frame, fist latch
+        self._held_palm: Optional[np.ndarray] = None
+        self._last_dual: Optional[bool] = None
+        self._fist: bool = False
+
+        # Gesture debouncing
+        self._gesture_candidate: StaticGesture = StaticGesture.NONE
+        self._gesture_since: float = 0.0
+        self._stable_gesture: StaticGesture = StaticGesture.NONE
+
+        # Orientation neutral (from calibration) and 1/2-hand debouncing
+        self.calib_samples_angles: List[np.ndarray] = []
+        self.neutral_pitch: float = 0.0
+        self.neutral_roll: float = 0.0
+        self._dual_state: bool = False
+        self._dual_pending_since: Optional[float] = None
+        self._last_pos_cx: Optional[float] = None
+
+        # Requests polled by the teleop loop
+        self._reset_objects_requested: bool = False
 
         # Standalone gesture classifier & landmark processor
         self.processor = LandmarkProcessor()
@@ -263,6 +323,7 @@ class WebcamHandSource(HandInputSource):
             self.calib_last_time = None
             self.calib_samples_pos.clear()
             self.calib_samples_span.clear()
+            self.calib_samples_angles.clear()
             self.calibrated_origin = None
             self.current_mode = "CALIBRATING"
             self.active_movement_msg = "CALIBRATION RE-STARTED: HOLD HAND STEADY"
@@ -322,6 +383,125 @@ class WebcamHandSource(HandInputSource):
                 raw_velocity=self._state.raw_velocity.copy() if self._state.raw_velocity is not None else None,
             )
 
+    def consume_reset_request(self) -> bool:
+        """True once after the user pressed 'r' (reset sim objects) in the preview."""
+        req = self._reset_objects_requested
+        self._reset_objects_requested = False
+        return req
+
+    def toggle_precision(self) -> None:
+        """Switch between NORMAL and PRECISION (25% speed) while active."""
+        with self._lock:
+            if self.current_mode == "NORMAL":
+                self.current_mode = "PRECISION"
+            elif self.current_mode == "PRECISION":
+                self.current_mode = "NORMAL"
+
+    def _reset_tracking(self) -> None:
+        """Forget filter history (hand lost or position hand switched)."""
+        self._pos_filter_r.reset()
+        self._held_palm = None
+
+    def _apply_backlash(self, pos: np.ndarray) -> np.ndarray:
+        """Output follows the input only once it moves more than `backlash` away.
+
+        Continuous everywhere (unlike a dead zone around a fixed origin), so it
+        removes resting jitter without adding a jump when motion starts.
+        """
+        if self._held_palm is None or self.backlash <= 0.0:
+            self._held_palm = pos.copy()
+            return pos.copy()
+        d = pos - self._held_palm
+        n = float(np.linalg.norm(d))
+        if n > self.backlash:
+            self._held_palm = self._held_palm + d * (1.0 - self.backlash / n)
+        return self._held_palm.copy()
+
+    def _rate_banner(self, diff: np.ndarray) -> str:
+        """Joystick guidance text for an offset from the calibrated center."""
+        dz = np.asarray(RATE_DEADZONE)
+        fs = np.asarray(RATE_FULLSCALE)
+        if np.all(np.abs(diff) <= dz):
+            return "CENTERED - ARM STOPPED"
+        parts = []
+        names = (("RIGHT", "LEFT"), ("UP", "DOWN"), ("FORWARD", "BACK"))
+        for i, (pos_name, neg_name) in enumerate(names):
+            if abs(diff[i]) > dz[i]:
+                pct = min(100, int(100 * ((abs(diff[i]) - dz[i]) / fs[i]) ** 2))
+                parts.append(f"{pos_name if diff[i] > 0 else neg_name} {pct}%")
+        return "JOYSTICK: " + " + ".join(parts)
+
+    def _draw_joystick(self, frame, palm: Optional[np.ndarray]) -> None:
+        """Center box (dead zone) at the calibrated spot and a stick line to the hand."""
+        import cv2
+        if self.calibrated_origin is None:
+            return
+        h, w, _ = frame.shape
+        k = 1.0 / (0.25 * 2.2)  # palm units -> normalized image coordinates
+
+        def to_px(p):
+            return int((p[0] * k + 0.5) * w), int((0.5 - p[1] * k) * h)
+
+        c = to_px(self.calibrated_origin)
+        hx, hy = int(RATE_DEADZONE[0] * k * w), int(RATE_DEADZONE[1] * k * h)
+        inside = palm is None or bool(
+            np.all(np.abs(palm - self.calibrated_origin) <= np.asarray(RATE_DEADZONE))
+        )
+        box_col = (0, 255, 120) if inside else (0, 200, 255)
+        cv2.rectangle(frame, (c[0] - hx, c[1] - hy), (c[0] + hx, c[1] + hy), box_col, 2, cv2.LINE_AA)
+        cv2.drawMarker(frame, c, box_col, cv2.MARKER_CROSS, 14, 1, cv2.LINE_AA)
+        cv2.putText(frame, "CENTER", (c[0] - hx, c[1] - hy - 6), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.4, box_col, 1, cv2.LINE_AA)
+        if palm is not None and not inside:
+            cv2.arrowedLine(frame, c, to_px(palm), (0, 200, 255), 3, cv2.LINE_AA, tipLength=0.2)
+            dzz = palm[2] - self.calibrated_origin[2]
+            if abs(dzz) > RATE_DEADZONE[2]:
+                label = "FORWARD" if dzz > 0 else "BACK"
+                cv2.putText(frame, label, (c[0] + hx + 6, c[1] + 4), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.5, (0, 200, 255), 2, cv2.LINE_AA)
+
+    def _relative_angles(self, pitch: float, roll: float) -> Tuple[float, float]:
+        """Pitch/roll relative to the calibrated resting hand, with a soft dead band."""
+        def soft(a: float) -> float:
+            return float(np.sign(a) * max(0.0, abs(a) - ORIENT_DEADZONE_DEG))
+        if not self.calibrated:
+            return pitch, roll
+        return soft(pitch - self.neutral_pitch), soft(roll - self.neutral_roll)
+
+    def _update_dual(self, n_hands: int, now_t: float) -> bool:
+        """Debounced 1<->2-hand mode."""
+        want = n_hands >= 2
+        if want == self._dual_state:
+            self._dual_pending_since = None
+        elif self._dual_pending_since is None:
+            self._dual_pending_since = now_t
+        elif now_t - self._dual_pending_since >= DUAL_SWITCH_S:
+            self._dual_state = want
+            self._dual_pending_since = None
+        return self._dual_state
+
+    def _closest_to_last(self, hands: List[Dict[str, Any]]) -> int:
+        if self._last_pos_cx is None:
+            return 0
+        return int(np.argmin([abs(h["center_x"] - self._last_pos_cx) for h in hands]))
+
+    def _update_fist(self, curl: float) -> float:
+        if self._fist and curl > FIST_EXIT_CURL:
+            self._fist = False
+        elif not self._fist and curl < FIST_ENTER_CURL:
+            self._fist = True
+        return 1.0 if self._fist else 0.0
+
+    def _debounce_gesture(self, gesture: StaticGesture, now_t: float) -> StaticGesture:
+        """Report a gesture only after it has been seen continuously for a short hold."""
+        if gesture != self._gesture_candidate:
+            self._gesture_candidate = gesture
+            self._gesture_since = now_t
+        hold = COMMAND_GESTURE_HOLD_S if gesture in _COMMAND_GESTURES else GESTURE_HOLD_S
+        if now_t - self._gesture_since >= hold:
+            self._stable_gesture = gesture
+        return self._stable_gesture
+
     def _apply_deadband_and_force_curve(self, raw_pos: np.ndarray) -> Tuple[np.ndarray, str]:
         """Apply anti-shiver deadband and power resistance shaping relative to calibrated base."""
         if self.calibrated_origin is None:
@@ -338,9 +518,10 @@ class WebcamHandSource(HandInputSource):
         excess_dir = diff / max(1e-4, r)
         excess_mag = r - self.deadzone_radius
 
-        # 3. Progressive force resistance curve ("strong force needed to move")
+        # 3. Optional progressive resistance curve (force_exponent=1.0 -> linear/off).
+        # Not capped, so large reaches are never clipped here.
         d_max = 0.18
-        u = min(1.0, excess_mag / d_max)
+        u = excess_mag / d_max
         u_shaped = u ** self.force_exponent
         effective_mag = u_shaped * d_max
         effective_pos = self.calibrated_origin + excess_dir * effective_mag
@@ -419,7 +600,7 @@ class WebcamHandSource(HandInputSource):
 
                 # Process detected hands (Decoupled Dual-Hand or Single-Hand)
                 if len(hands) >= 1:
-                    is_dual = (len(hands) >= 2)
+                    is_dual = self._update_dual(len(hands), now_t) and len(hands) >= 2
 
                     if is_dual:
                         # Mirrored webcam convention:
@@ -436,13 +617,23 @@ class WebcamHandSource(HandInputSource):
                             raw_wrist = raw_landmarks_list[1]
                             raw_pos = raw_landmarks_list[0]
                     else:
-                        hand_pos = hands[0]
-                        hand_wrist = hands[0]
-                        raw_pos = raw_landmarks_list[0]
-                        raw_wrist = raw_landmarks_list[0]
+                        # One hand drives everything. If a second detection flickers
+                        # in, keep following the hand we were already tracking.
+                        i = self._closest_to_last(hands)
+                        hand_pos = hands[i]
+                        hand_wrist = hands[i]
+                        raw_pos = raw_landmarks_list[i]
+                        raw_wrist = raw_landmarks_list[i]
+                    self._last_pos_cx = hand_pos["center_x"]
 
-                    # Filter position of Position Hand through anti-shiver 1-Euro filter
+                    # The position hand changes identity when a 2nd hand appears or
+                    # leaves: restart filtering so the target doesn't glide across.
+                    if self._last_dual is not None and is_dual != self._last_dual:
+                        self._reset_tracking()
+                    self._last_dual = is_dual
+
                     filtered_palm = self._pos_filter_r.filter(hand_pos["palm_3d"], now_t)
+                    grab_val = self._update_fist(hand_pos["curl"])
 
                     # Filter orientation and pinch from Wrist/Gripper Hand
                     filtered_angles = self._angle_filter.filter(
@@ -488,6 +679,7 @@ class WebcamHandSource(HandInputSource):
                         gesture = pos_gesture if pos_gesture != StaticGesture.NONE else wrist_gesture
                         conf = max(pos_conf, wrist_conf)
 
+                    gesture = self._debounce_gesture(gesture, now_t)
                     self.active_gesture = gesture
                     self.gesture_confidence = conf
 
@@ -499,6 +691,7 @@ class WebcamHandSource(HandInputSource):
 
                         self.calib_samples_pos.append(filtered_palm)
                         self.calib_samples_span.append(hand_pos["hand_span"])
+                        self.calib_samples_angles.append(np.array(filtered_angles))
 
                         calib_progress = min(1.0, self.calib_elapsed / self.calibration_duration)
                         remain = max(0.0, self.calibration_duration - self.calib_elapsed)
@@ -506,6 +699,9 @@ class WebcamHandSource(HandInputSource):
                         if self.calib_elapsed >= self.calibration_duration:
                             self.calibrated_origin = np.mean(self.calib_samples_pos, axis=0)
                             self.calibrated_span = float(np.mean(self.calib_samples_span))
+                            if self.calib_samples_angles:
+                                ang = np.median(np.array(self.calib_samples_angles), axis=0)
+                                self.neutral_pitch, self.neutral_roll = float(ang[0]), float(ang[1])
                             self.calibrated = True
                             self.calibrating = False
                             self.current_mode = "STANDBY"
@@ -514,7 +710,6 @@ class WebcamHandSource(HandInputSource):
                             self.active_movement_msg = f"CALIBRATING BASE: {remain:.1f}s - HOLD HAND STEADY"
 
                         effective_palm = filtered_palm.copy()
-                        calib_msg = self.active_movement_msg
 
                     # 2. POST-CALIBRATION: MODES & FORCE DEADBAND
                     else:
@@ -534,10 +729,8 @@ class WebcamHandSource(HandInputSource):
                                 self.active_movement_msg = "STANDBY MODE: SHOW OPEN PALM OR OK TO START"
 
                         elif self.current_mode in ("NORMAL", "PRECISION"):
-                            # Gesture Mode Transitions:
-                            if gesture == StaticGesture.PINCH or filtered_pinch > 0.65:
-                                self.current_mode = "PRECISION"
-                            elif gesture == StaticGesture.THUMBS_DOWN:
+                            # Gesture Mode Transitions (precision is the 'p' key):
+                            if gesture == StaticGesture.THUMBS_DOWN:
                                 self.current_mode = "STANDBY"
                                 self.active_movement_msg = "PAUSED (STANDBY MODE)"
                             elif gesture == StaticGesture.V_SIGN:
@@ -546,28 +739,27 @@ class WebcamHandSource(HandInputSource):
                                     self.last_waypoint_saved_time = now_t
                                 self.active_movement_msg = f"WAYPOINT #{len(self.saved_waypoints)} SAVED!"
                             elif gesture == StaticGesture.CROSSED_FINGERS:
-                                effective_palm = self.calibrated_origin.copy()
                                 self.active_movement_msg = "HOME COMMAND: RETURNING TO CALIBRATED BASE"
-                            else:
-                                if self.current_mode == "PRECISION" and filtered_pinch < 0.35:
-                                    self.current_mode = "NORMAL"
 
-                            # Apply intentional force resistance and deadband
-                            effective_palm, move_text = self._apply_deadband_and_force_curve(filtered_palm)
+                            # Jitter removal (backlash) + optional shaping; the 25% precision
+                            # scaling is applied once, in the controller.
+                            shaped, move_text = self._apply_deadband_and_force_curve(filtered_palm)
+                            effective_palm = self._apply_backlash(shaped)
+                            if self.control_mode == "rate" and self.calibrated_origin is not None:
+                                move_text = self._rate_banner(effective_palm - self.calibrated_origin)
                             if self.current_mode == "PRECISION":
-                                # Scale down relative displacement by 4x for precision
-                                if self.calibrated_origin is not None:
-                                    disp = effective_palm - self.calibrated_origin
-                                    effective_palm = self.calibrated_origin + disp * 0.25
                                 self.active_movement_msg = f"PRECISION (25% SPEED) | {move_text}"
                             elif gesture not in (StaticGesture.V_SIGN, StaticGesture.CROSSED_FINGERS):
                                 self.active_movement_msg = move_text
 
                     with self._lock:
                         self._state.palm = effective_palm
-                        self._state.grab = hand_pos["grab"]
-                        self._state.pitch = float(filtered_angles[0])
-                        self._state.roll = float(filtered_angles[1])
+                        self._state.grab = grab_val
+                        rel_pitch, rel_roll = self._relative_angles(
+                            float(filtered_angles[0]), float(filtered_angles[1])
+                        )
+                        self._state.pitch = rel_pitch
+                        self._state.roll = rel_roll
                         self._state.pinch = float(np.clip(filtered_pinch, 0.0, 1.0))
                         self._state.dual_mode = is_dual
                         self._state.gesture = gesture.name
@@ -590,6 +782,10 @@ class WebcamHandSource(HandInputSource):
                             )
                         )
 
+                        if self.control_mode == "rate" and self.calibrated:
+                            active = self.current_mode in ("NORMAL", "PRECISION")
+                            self._draw_joystick(frame, effective_palm if active else None)
+
                         if is_dual:
                             # 1. Right Hand: Arm XYZ Position (Cyan)
                             _draw_hand_skeleton(frame, hand_pos["pts"], color=(255, 200, 0), thickness=2)
@@ -609,8 +805,12 @@ class WebcamHandSource(HandInputSource):
                             cv2.putText(frame, "1-HAND ALL-IN-ONE", (max(10, wx - 65), max(20, wy - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
 
                 else:
-                    # Hand not in view: pause calibration timer
+                    # Hand not in view: pause calibration timer, drop filter history
                     self.calib_last_time = None
+                    self._reset_tracking()
+                    self._last_dual = None
+                    self._fist = False
+                    self._last_pos_cx = None
                     with self._lock:
                         self._state.palm = None
                         self._state.grab = 0.0
@@ -663,7 +863,7 @@ class WebcamHandSource(HandInputSource):
                     # C. Real-Time Movement Banner (Center Bottom)
                     by = h - 45
                     cv2.rectangle(frame, (10, by - 26), (w - 10, by + 12), (15, 15, 15), -1)
-                    banner_color = (0, 255, 255) if "MOVING" in self.active_movement_msg else (
+                    banner_color = (0, 255, 120) if "CENTERED" in self.active_movement_msg else (0, 255, 255) if ("MOVING" in self.active_movement_msg or "JOYSTICK" in self.active_movement_msg) else (
                         (0, 255, 120) if "ACTIVE" in self.active_movement_msg or "ENGAGED" in self.active_movement_msg else (
                             (0, 0, 255) if "STOP" in self.active_movement_msg or "LOST" in self.active_movement_msg else (255, 255, 255)
                         )
@@ -674,7 +874,7 @@ class WebcamHandSource(HandInputSource):
                     # D. Gripper Gauge & Instructions
                     grip_pct = int(self._state.pinch * 100)
                     cv2.putText(frame, f"Gripper: {grip_pct}%", (14, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
-                    cv2.putText(frame, "[C] Recalibrate | [Space] E-Stop | [Q] Exit", (w - 310, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1, cv2.LINE_AA)
+                    cv2.putText(frame, "[P] Precision [R] Reset [C] Calib [Space] Stop [Q] Quit", (w - 420, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1, cv2.LINE_AA)
 
                     cv2.imshow("SO-101 Vision Hand Controller", frame)
                     key = cv2.waitKey(1) & 0xFF
@@ -685,6 +885,10 @@ class WebcamHandSource(HandInputSource):
                         self.reset_calibration()
                     elif key == ord(" "):
                         self.toggle_emergency_stop()
+                    elif key == ord("p"):
+                        self.toggle_precision()
+                    elif key == ord("r"):
+                        self._reset_objects_requested = True
 
         cap.release()
         if self.show_preview:

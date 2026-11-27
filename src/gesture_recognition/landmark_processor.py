@@ -1,16 +1,16 @@
 """Landmark processor: 1-Euro adaptive filtering, joint angle geometry, and finger state extraction."""
 
 from typing import Any, Dict, List, Optional, Tuple
+
 import numpy as np
 
 from gesture_recognition.gesture_definitions import (
     FINGER_LANDMARK_MAP,
-    FINGER_MCP_INDICES,
     FINGER_TIP_INDICES,
     FingerName,
     FingerState,
-    HandLandmarkData,
     Handedness,
+    HandLandmarkData,
 )
 from gesture_recognition.hand_orientation import calculate_hand_orientation
 

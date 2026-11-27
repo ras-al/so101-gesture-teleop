@@ -2,10 +2,9 @@
 
 import argparse
 import curses
-import time
 
-from so101_teleop.config import CALIBRATION_ID, DEFAULT_PORT
 from so101_teleop.backends.sim_robot import SimRobotBackend
+from so101_teleop.config import CALIBRATION_ID, DEFAULT_PORT
 
 
 def run_curses(stdscr, robot, step=3.0, lead=15.0):

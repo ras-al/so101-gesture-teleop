@@ -2,14 +2,15 @@
 
 import time
 from typing import Any, Dict, Optional, Tuple
+
 import numpy as np
 
 from gesture_recognition.gesture_definitions import (
     FINGER_MCP_INDICES,
     FINGER_TIP_INDICES,
     FingerName,
-    HandLandmarkData,
     Handedness,
+    HandLandmarkData,
     StaticGesture,
 )
 

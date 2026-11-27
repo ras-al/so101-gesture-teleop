@@ -1,10 +1,12 @@
 """Unit tests for WebcamHandSource integration."""
 
-from so101_teleop.backends.webcam_hand import WebcamHandSource, MODEL_PATH
-from so101_teleop.backends.sim_robot import SimRobotBackend
-from so101_teleop.teleop import TeleopController
 import os
+
 import numpy as np
+
+from so101_teleop.backends.sim_robot import SimRobotBackend
+from so101_teleop.backends.webcam_hand import MODEL_PATH, WebcamHandSource
+from so101_teleop.teleop import TeleopController
 
 
 def test_webcam_model_file_exists():
@@ -141,3 +143,78 @@ def test_two_hands_extraction_and_dual_sorting():
     assert hand_left["pinch"] > 0.5
 
 
+
+
+def test_backlash_removes_jitter_without_jumps():
+    from so101_teleop.backends.webcam_hand import WebcamHandSource
+    source = WebcamHandSource(show_preview=False, backlash=0.004)
+    rng = np.random.default_rng(0)
+    base = np.array([0.0, 0.2, 0.0])
+
+    # Resting hand with ~1.5 mm jitter -> output barely moves
+    outs = [source._apply_backlash(base + rng.normal(0, 0.0015, 3)) for _ in range(200)]
+    assert np.ptp(np.array(outs), axis=0).max() < 0.006
+
+    # Deliberate 5 cm move -> output follows to within the backlash, continuously
+    prev = outs[-1]
+    for k in range(1, 51):
+        out = source._apply_backlash(base + np.array([0.001 * k, 0.0, 0.0]))
+        assert np.linalg.norm(out - prev) < 0.0021  # no step bigger than the input step
+        prev = out
+    assert abs(prev[0] - 0.05) <= 0.0041
+
+
+def test_gesture_debounce_and_fist_hysteresis():
+    from gesture_recognition.gesture_definitions import StaticGesture
+    from so101_teleop.backends.webcam_hand import (
+        FIST_ENTER_CURL,
+        FIST_EXIT_CURL,
+        WebcamHandSource,
+    )
+    source = WebcamHandSource(show_preview=False)
+
+    # A single-frame THUMBS_DOWN misclassification must not act
+    assert source._debounce_gesture(StaticGesture.OPEN_PALM, 0.0) == StaticGesture.NONE
+    assert source._debounce_gesture(StaticGesture.OPEN_PALM, 0.2) == StaticGesture.OPEN_PALM
+    assert source._debounce_gesture(StaticGesture.THUMBS_DOWN, 0.23) == StaticGesture.OPEN_PALM
+    assert source._debounce_gesture(StaticGesture.OPEN_PALM, 0.26) == StaticGesture.OPEN_PALM
+    # Held long enough -> accepted
+    source._debounce_gesture(StaticGesture.THUMBS_DOWN, 1.0)
+    assert source._debounce_gesture(StaticGesture.THUMBS_DOWN, 1.5) == StaticGesture.THUMBS_DOWN
+
+    # Curl hovering between thresholds keeps the previous fist state (no flicker)
+    mid = 0.5 * (FIST_ENTER_CURL + FIST_EXIT_CURL)
+    assert source._update_fist(1.8) == 0.0
+    assert source._update_fist(mid) == 0.0
+    assert source._update_fist(FIST_ENTER_CURL - 0.05) == 1.0
+    assert source._update_fist(mid) == 1.0
+    assert source._update_fist(FIST_EXIT_CURL + 0.05) == 0.0
+
+
+def test_orientation_relative_to_calibrated_hand_with_deadband():
+    from so101_teleop.backends.webcam_hand import ORIENT_DEADZONE_DEG, WebcamHandSource
+    source = WebcamHandSource(show_preview=False)
+    source.calibrated = True
+    source.neutral_pitch, source.neutral_roll = 20.0, -15.0
+    # Resting hand (tilted the way it was at calibration) -> neutral
+    assert source._relative_angles(20.0, -15.0) == (0.0, 0.0)
+    # Small wobble ignored
+    assert source._relative_angles(20.0 + ORIENT_DEADZONE_DEG - 1, -15.0 - 5) == (0.0, 0.0)
+    # Deliberate tilt passes through continuously (no jump at the band edge)
+    p, r = source._relative_angles(20.0 + ORIENT_DEADZONE_DEG + 10, -15.0)
+    assert abs(p - 10.0) < 1e-9 and r == 0.0
+
+
+def test_dual_hand_mode_is_debounced():
+    from so101_teleop.backends.webcam_hand import DUAL_SWITCH_S, WebcamHandSource
+    source = WebcamHandSource(show_preview=False)
+    assert source._update_dual(1, 0.0) is False
+    # A second hand flickering in for one frame does not switch modes
+    assert source._update_dual(2, 0.1) is False
+    assert source._update_dual(1, 0.13) is False
+    # Seen continuously long enough -> dual
+    source._update_dual(2, 1.0)
+    assert source._update_dual(2, 1.0 + DUAL_SWITCH_S) is True
+    # Brief drop-out keeps dual
+    assert source._update_dual(1, 1.5) is True
+    assert source._update_dual(2, 1.55) is True

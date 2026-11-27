@@ -2,13 +2,13 @@
 
 import argparse
 import time
-import numpy as np
+
 import mujoco
 import mujoco.viewer
 
+from so101_teleop.backends.sim_robot import SimRobotBackend
 from so101_teleop.config import ARM_JOINTS, CALIBRATION_ID, DEFAULT_PORT, real_to_sim
 from so101_teleop.ik import load_so101_model
-from so101_teleop.backends.sim_robot import SimRobotBackend
 
 
 def main() -> None:

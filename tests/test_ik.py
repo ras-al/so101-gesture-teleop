@@ -1,7 +1,6 @@
 """Unit tests for SO-101 kinematics, IK solver, and workspace clamping."""
 
 import numpy as np
-import mujoco
 
 from so101_teleop.config import (
     ARM_JOINTS,
@@ -63,3 +62,23 @@ def test_workspace_reach_clamping():
     clamped_low = reach.clamp(low_pt)
     assert clamped_low[2] >= Z_MIN - 1e-6
 
+
+
+def test_tool_ik_does_not_stall_when_lifting_straight_up():
+    """Lifting with the gripper pointing down used to pin wrist_flex at its limit
+    and leave the tip 16 mm off target. Position must win over gripper angle."""
+    from so101_teleop.config import real_to_sim
+    from so101_teleop.ik import GRASP_SITE, ToolIKSolver
+
+    model, data = load_so101_model(add_mocap_target=False)
+    solver = ToolIKSolver(model, data, site_name=GRASP_SITE)
+    for j, deg in {"shoulder_pan": -24, "shoulder_lift": 8, "elbow_flex": 25, "wrist_flex": 57}.items():
+        data.qpos[model.joint(j).qposadr[0]] = real_to_sim(deg, j)
+
+    cube = np.array([0.22, 0.08, 0.015])
+    worst = 0.0
+    for k in range(1, 61):
+        target = cube + [0.0, 0.0, 0.11 * min(1.0, k / 30)]
+        worst = max(worst, solver.solve(target, 90.0))
+    assert worst < 0.003, f"tip lagged {worst * 1000:.1f} mm behind the target"
+    assert solver.tool_pitch_deg() > 70.0  # still pointing mostly down

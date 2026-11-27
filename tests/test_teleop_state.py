@@ -2,9 +2,9 @@
 
 import numpy as np
 
-from so101_teleop.config import ARM_JOINTS, MAX_STEP, ROLL_LIM, FLEX_LIM
 from so101_teleop.backends.base import HandState
 from so101_teleop.backends.sim_robot import SimRobotBackend
+from so101_teleop.config import ARM_JOINTS, FLEX_LIM, MAX_STEP, ROLL_LIM
 from so101_teleop.teleop import TeleopController
 
 
@@ -30,7 +30,7 @@ def test_relative_clutch_no_jump_on_entry():
     robot.disconnect()
 
 
-def test_fist_pause_and_resume_reanchors():
+def test_fist_clutch_holds_and_reanchors():
     robot = SimRobotBackend()
     robot.connect()
     ctrl = TeleopController(robot)
@@ -38,29 +38,57 @@ def test_fist_pause_and_resume_reanchors():
 
     # Active frame
     ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), grab=0.0))
-    assert not ctrl.paused
     assert ctrl.anchor_hand is not None
 
-    # Make fist -> toggles paused=True and clears anchor
-    ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), grab=1.0))
-    assert ctrl.paused
+    # Fist -> clutch: arm holds, anchor cleared (not a pause toggle)
+    info = ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), grab=1.0))
+    assert "CLUTCH" in info["status"]
+    assert not ctrl.paused
     assert ctrl.anchor_hand is None
     assert ctrl.grip_locked
-
     frozen_target = ctrl.ik_data.mocap_pos[0].copy()
 
-    # Open hand while still paused (fist_down resets on grab < 0.5)
-    ctrl.step(HandState(palm=np.array([0.2, 0.3, -0.2]), grab=0.0))
-    assert ctrl.paused
+    # Move the hand while the fist is closed -> target stays frozen
+    ctrl.step(HandState(palm=np.array([0.2, 0.3, -0.2]), grab=1.0))
     assert np.allclose(ctrl.ik_data.mocap_pos[0], frozen_target)
 
-    # Second fist -> resumes
-    ctrl.step(HandState(palm=np.array([0.2, 0.3, -0.2]), grab=1.0))
-    assert not ctrl.paused
-
-    # Open hand at new position -> re-anchors at frozen_target without jumping
+    # Open hand at the new position -> resumes from frozen_target without jumping
     info = ctrl.step(HandState(palm=np.array([0.2, 0.3, -0.2]), grab=0.0))
     assert np.allclose(info["target"], frozen_target, atol=1e-6)
+    robot.disconnect()
+
+
+def test_mode_and_hand_count_changes_do_not_jump():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+
+    ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0])))
+    ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.06])))
+    before = ctrl.ik_data.mocap_pos[0].copy()
+
+    # Switching to precision mode must not rescale the existing offset (no jump back)
+    info = ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.06]), mode="PRECISION"))
+    assert np.allclose(info["target"], before, atol=1e-6)
+
+    # A second hand appearing changes which hand drives position -> re-anchor
+    info = ctrl.step(HandState(palm=np.array([0.15, 0.1, -0.1]), dual_mode=True))
+    assert np.allclose(info["target"], before, atol=1e-6)
+    robot.disconnect()
+
+
+def test_pinch_closes_gripper_without_slowing_arm():
+    robot = SimRobotBackend()
+    robot.connect()
+    ctrl = TeleopController(robot)
+    ctrl.initialize()
+
+    ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), pinch=1.0))
+    for _ in range(10):
+        info = ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), pinch=1.0))
+    assert info["mode"] == "NORMAL"
+    assert ctrl.grip < 20.0
     robot.disconnect()
 
 
@@ -97,9 +125,9 @@ def test_rate_limiting_and_wrist_limits():
     ctrl = TeleopController(robot)
     ctrl.initialize()
 
-    prev_sent = ctrl.sent.copy()
     # Anchor
     ctrl.step(HandState(palm=np.array([0.0, 0.2, 0.0]), pitch=0.0, roll=0.0))
+    prev_sent = ctrl.sent.copy()
     # Huge sudden jump + extreme pitch/roll
     ctrl.step(HandState(palm=np.array([0.5, 0.6, -0.5]), pitch=500.0, roll=500.0))
 
@@ -179,7 +207,7 @@ def test_standby_requires_explicit_activation():
 
     # Show OK_SIGN or OPEN_PALM to activate
     hand_activate = HandState(palm=np.array([0.2, 0.25, 0.05]), mode="STANDBY", gesture="OK_SIGN")
-    info_act = ctrl.step(hand_activate)
+    ctrl.step(hand_activate)
     assert ctrl.mode == "NORMAL"
     robot.disconnect()
 
@@ -290,8 +318,8 @@ def test_two_hand_decoupled_control():
 
     # Target translated forward
     assert info["target"][0] > ctrl.home_target[0]
-    # Wrist flex tilted towards pitch goal
-    assert ctrl.sent["wrist_flex"] < -5.0  # WRIST_GAIN is -1.0
+    # Hand pitch +30 with WRIST_GAIN -1 -> gripper tilts up from the 60 deg neutral
+    assert ctrl.tool_pitch < ctrl.home_pitch - 10.0
     # Status indicates 2-HANDS active
     assert "2-HANDS" in info["status"]
     robot.disconnect()

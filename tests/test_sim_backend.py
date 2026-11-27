@@ -1,8 +1,7 @@
 """Unit tests for SimRobotBackend."""
 
-import numpy as np
-from so101_teleop.config import ALL_JOINTS, ROLL_LIM
 from so101_teleop.backends.sim_robot import SimRobotBackend
+from so101_teleop.config import ALL_JOINTS, ROLL_LIM
 
 
 def test_sim_backend_connect_and_observe():

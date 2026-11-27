@@ -2,13 +2,14 @@
 
 import argparse
 import time
-import numpy as np
+
 import mujoco
 import mujoco.viewer
+import numpy as np
 
+from so101_teleop.backends.sim_robot import SimRobotBackend
 from so101_teleop.config import ARM_JOINTS, CALIBRATION_ID, DEFAULT_PORT, MAX_STEP, real_to_sim, sim_to_real
 from so101_teleop.ik import IKSolver, load_so101_model
-from so101_teleop.backends.sim_robot import SimRobotBackend
 
 
 def main() -> None:
@@ -42,12 +43,18 @@ def main() -> None:
     nudge = np.zeros(3)
 
     def key_callback(key: int) -> None:
-        if key == 265:    nudge[0] += step_m
-        elif key == 264:  nudge[0] -= step_m
-        elif key == 263:  nudge[1] += step_m
-        elif key == 262:  nudge[1] -= step_m
-        elif key == 266:  nudge[2] += step_m
-        elif key == 267:  nudge[2] -= step_m
+        if key == 265:
+            nudge[0] += step_m
+        elif key == 264:
+            nudge[0] -= step_m
+        elif key == 263:
+            nudge[1] += step_m
+        elif key == 262:
+            nudge[1] -= step_m
+        elif key == 266:
+            nudge[2] += step_m
+        elif key == 267:
+            nudge[2] -= step_m
 
     view_model = robot.model if isinstance(robot, SimRobotBackend) else ik_model
     view_data = robot.data if isinstance(robot, SimRobotBackend) else ik_data

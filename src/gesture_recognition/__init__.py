@@ -9,9 +9,9 @@ from gesture_recognition.gesture_definitions import (
     FingerName,
     FingerState,
     GestureResult,
+    Handedness,
     HandLandmarkData,
     HandOrientationData,
-    Handedness,
     StaticGesture,
 )
 from gesture_recognition.hand_orientation import HandOrientationEstimator, calculate_hand_orientation

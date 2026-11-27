@@ -1,7 +1,7 @@
 """Ultraleap / Leap Motion HandInputSource wrapper."""
 
 import threading
-from typing import Optional
+
 import numpy as np
 
 from so101_teleop.backends.base import HandInputSource, HandState

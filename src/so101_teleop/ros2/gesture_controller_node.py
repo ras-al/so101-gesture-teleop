@@ -19,30 +19,27 @@ Published Topics:
 
 import argparse
 import json
-import sys
-import time
-from typing import Dict, List, Optional
-import numpy as np
+from typing import Dict, Optional
 
 import rclpy
-from rclpy.node import Node
 from rclpy.duration import Duration
-from std_msgs.msg import String, Bool, Float64MultiArray
+from rclpy.node import Node
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool, Float64MultiArray, String
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
+from so101_teleop.backends.base import HandInputSource, RobotBackend
+from so101_teleop.backends.mock_hand import MockHandSource
+from so101_teleop.backends.sim_robot import SimRobotBackend
+from so101_teleop.backends.webcam_hand import WebcamHandSource
 from so101_teleop.config import (
-    ARM_JOINTS,
     ALL_JOINTS,
-    DEFAULT_PORT,
+    ARM_JOINTS,
     CALIBRATION_ID,
+    DEFAULT_PORT,
     real_to_sim,
     sim_to_real,
 )
-from so101_teleop.backends.base import HandInputSource, RobotBackend
-from so101_teleop.backends.sim_robot import SimRobotBackend
-from so101_teleop.backends.mock_hand import MockHandSource
-from so101_teleop.backends.webcam_hand import WebcamHandSource
 from so101_teleop.teleop import TeleopController
 
 
@@ -98,7 +95,11 @@ class SO101GestureControllerNode(Node):
         self.robot.connect()
 
         # 2. Setup Teleop Controller & Kinematic Digital Twin
-        self.controller = TeleopController(self.robot)
+        # Webcam uses joystick-style rate control around the calibrated hand position
+        control_mode = "rate" if self.hand_name == "webcam" else "position"
+        self.controller = TeleopController(
+            self.robot, control_mode=control_mode, dt=1.0 / max(1.0, self.rate_hz)
+        )
         self.controller.initialize()
 
         # 3. Setup Hand Input Source
@@ -106,6 +107,7 @@ class SO101GestureControllerNode(Node):
             self.hand_source: HandInputSource = WebcamHandSource(
                 camera_id=self.cam_id,
                 show_preview=self.show_preview,
+                control_mode=control_mode,
             )
         elif self.hand_name == "mock":
             self.hand_source = MockHandSource()

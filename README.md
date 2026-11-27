@@ -1,209 +1,202 @@
-# SO-101 Leap Motion Teleoperation & Digital Twin
+# SO-101 Gesture Teleoperation
 
-A simulation-first implementation of [Jordaine777/so101-leap-teleop](https://github.com/Jordaine777/so101-leap-teleop.git) for the **SO-101 (SO-ARM100)** robotic arm.
+[![CI](https://github.com/ras-al/so101-gesture-teleop/actions/workflows/ci.yml/badge.svg)](https://github.com/ras-al/so101-gesture-teleop/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11-blue)
+![MuJoCo](https://img.shields.io/badge/sim-MuJoCo%203-orange)
+![ROS 2](https://img.shields.io/badge/ROS%202-Humble-22314E)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-This codebase enables full development, tuning, and testing in **MuJoCo simulation today**, while providing drop-in hardware backend abstractions for physical Feetech STS3215 servos (via LeRobot) and physical Leap Motion controllers (via Ultraleap) when ready.
+**Control a 6-DOF robot arm with your bare hand and an ordinary webcam.**
+MediaPipe tracks your hand. A joystick-style controller turns hand motion into gripper
+motion. A custom inverse-kinematics solver drives the [SO-101](https://github.com/TheRobotStudio/SO-ARM100)
+arm, and a MuJoCo physics simulation lets you pick up and place objects before touching real hardware.
 
----
-
-## Workspace Structure
-
-```
-robotic_arm/
-├── models/so101/               # Clean MuJoCo robot model (scene.xml, so101_new_calib.xml, STL assets)
-├── src/so101_teleop/           # Modular Python package
-│   ├── config.py               # Central limits, transforms, gains, and calibration offsets
-│   ├── ik.py                   # 3-DOF wrist-split DLS Jacobian IK & spherical reach clamping
-│   ├── teleop.py               # Main teleop state machine (clutch, fist pause, gripper lock)
-│   ├── backends/
-│   │   ├── base.py             # RobotBackend & HandInputSource interfaces
-│   │   ├── sim_robot.py        # MuJoCo simulated robot arm (with physics or kinematic mode)
-│   │   ├── real_robot.py       # Physical arm wrapper using LeRobot SOFollower
-│   │   ├── mock_hand.py        # Keyboard/scripted hand input source for testing
-│   │   └── leap_hand.py        # Physical Leap Motion tracker via Ultraleap SDK
-│   └── demos/                  # Sim-capable ports of upstream tools
-│       ├── fk_test.py          # Drag joint sliders, see tip XYZ
-│       ├── ik_test.py          # Solves 5-DOF IK to red sphere target
-│       ├── drag_ik.py          # Arrow keys move mocap target with rate-limited IK
-│       ├── goto_ik.py          # Arrow keys move target; Enter glides arm via S-curve
-│       ├── visuals.py          # Visualizes FK poses & Jacobian nudge trails per joint
-│       ├── wave.py             # Coordinated multi-joint harmonic wave
-│       ├── mirror.py           # Digital twin alignment (sign and offset calibration)
-│       └── keyboardpan.py      # Terminal curses joint control
-├── tests/                      # PyTest automated unit test suite
-├── run_tests.sh                # Test runner script (bypasses system ROS plugin conflicts)
-├── pyproject.toml              # Build config and CLI console scripts
-└── .gitignore                  # Git ignore rules for venv, caches, and build artifacts
-```
+<p align="center">
+  <img src="docs/demo.gif" alt="SO-101 arm picking a cube and a cylinder into a bin in MuJoCo" width="480"><br>
+  <em>The teleop controller picking two objects into a bin in the MuJoCo pick-and-place scene
+  (scripted hand input, rendered by <a href="scripts/render_demo.py">scripts/render_demo.py</a>).</em>
+</p>
 
 ---
 
-## 1. Quickstart: Running in Simulation (No Hardware Needed)
+## Highlights
 
-All dependencies (`mujoco`, `numpy`, `pytest`) are installed inside `.venv`.
+- **Webcam hand tracking, no special hardware.** MediaPipe Hand Landmarker with a tuned
+  1-Euro filter and a small backlash filter. Depth comes from apparent palm size, and
+  gestures are debounced and fist detection has hysteresis so modes don't flicker.
+- **Joystick-style control.** The calibrated hand position is the center. Move your hand
+  away and the gripper moves that way, faster the farther you go, with acceleration-limited
+  starts and stops. Return to center and it stops. A dead zone, axis snapping, and a
+  "return to center before moving" safety interlock keep it controllable.
+- **Gripper-tip IK with a held tool angle.** A damped-least-squares solver puts the point
+  between the gripper fingers on target as the **primary task** and keeps the gripper's angle
+  to the table in the **null space** as a secondary task. It handles joint limits by locking
+  joints that hit a limit, backs off infeasible angles, and restarts from known-good postures
+  under a 12 ms time budget.
+- **Graspable physics.** The stock MJCF collides with convex hulls of whole STL parts, which
+  fill the gap between the jaws. At load time, the two jaw hulls are replaced with box finger
+  pads, so objects can actually be grasped (verified by an automated pick-and-lift test).
+- **Pick-and-place test scene.** Cubes, a cylinder, a block, a ball, a drop-off bin, and a
+  target pad, with one-key reset.
+- **Same controller everywhere.** The MuJoCo simulation, a real SO-101 arm (via LeRobot),
+  and a **ROS 2 Humble node** that publishes `JointTrajectory` / joint commands all share
+  one `RobotBackend` interface.
+- **Tested.** 70+ pytest tests cover the controller state machine, filters, IK regressions,
+  the joystick dynamics, and an end-to-end physics grasp. Ruff lint and CI run on GitHub Actions.
 
-### Run Automated Unit Tests
-```bash
-./run_tests.sh -v
-```
-Verifies:
-- 3-DOF wrist IK convergence (`< 2 mm` error).
-- Reach clamping (`R_MIN`, `R_MAX`, table floor `Z_MIN >= 0.05 m`).
-- Relative clutch (zero arm jerk when hand enters frame).
-- Fist gesture pause/resume state machine.
-- Gripper lock and catch-up mechanism.
-- `MAX_STEP = 3.0°/frame` velocity rate limiting.
+## How it works
 
-### Launch Vision-Based Teleop with your Webcam
-```bash
-.venv/bin/so101-teleop --backend sim --hand webcam
-```
-This opens your webcam (device `/dev/video0`) with MediaPipe 3D hand tracking and the live MuJoCo simulation side-by-side.
-
-#### 5-Second Base Neutral Calibration & Anti-Shiver Control
-1. **5.0s Calibration Phase**: On startup, hold your hand resting in front of the camera. The on-screen progress bar fills from 0% to 100%, locking your neutral resting hand $(X_0, Y_0, Z_0)$ and span as the zero reference frame before movement is allowed. Press `'c'` anytime to recalibrate.
-2. **Anti-Shiver Deadband (2.5 cm)**: Tremors inside 2.5 cm are filtered to zero displacement, eliminating hovering jitter.
-3. **Intentional Force Curve ($u^{1.6}$)**: Movement outside the deadband applies a progressive power resistance curve ("strong force like real 3D"), preventing accidental twitches.
-4. **Live Movement Banner**: A real-time HUD displays active direction (e.g. `--> MOVING RIGHT (X+) : 42 mm/s`) and mode badges.
-
-#### 🎮 Decoupled Two-Hand Control (Automatic Multi-Hand Detection)
-When both hands are visible to the webcam, the system automatically engages **Decoupled Two-Hand Control**:
-
-| Hand | Role & HUD Wireframe | What It Controls |
-| :--- | :--- | :--- |
-| **Right Hand** | **Arm Translation ($X, Y, Z$)**<br/>*(Cyan wireframe with `RIGHT: POS (XYZ)` badge)* | • Steers end-effector $(X, Y, Z)$ through 3-DOF IK (`shoulder_pan`, `shoulder_lift`, `elbow_flex`).<br/>• **Fist**: Clutch / pause toggle (re-position hand comfortably). |
-| **Left Hand** | **Wrist Orientation & Gripper**<br/>*(Orange wireframe with 2-jaw gripper claw)* | • **Tilt fingers up/down**: Bends `wrist_flex` pitch.<br/>• **Twist hand sideways**: Spins `wrist_roll` roll.<br/>• **Pinch (Thumb + Index)**: Precision proportional gripper pinch.<br/>• **Open Palm / Closed Fist**: Opens / closes the gripper claw. |
-
-*(If only one hand is shown, the system automatically falls back to **1-Hand All-In-One** control where a single hand drives translation, wrist, and gripper simultaneously).*
-
-#### ✋ Gesture Control Scheme & Mode State Machine
-
-| Control Mode | Behavior & Activation |
-| :--- | :--- |
-| **`CALIBRATING`** | Active for first 5.0s. Robot holds resting home pose. |
-| **`STANDBY`** | Holds position safely. Show **Open Palm** or **OK Sign** to activate. |
-| **`NORMAL`** | Standard 1:1 sensitivity. Hand displacement drives end-effector XYZ. |
-| **`PRECISION`** | Triggered by **Pinch**. Reduces speed to **25%** for fine millimeter positioning. |
-| **`E-STOP`** | Software safety interlock (Spacebar/Esc). Holds arm; ordinary gestures cannot override. |
-
-#### 🤖 Gesture-to-Robot Action Commands
-
-| Gesture | Robot Action |
-| :--- | :--- |
-| **Move hand Right / Left** | Move end effector Right / Left |
-| **Move hand Up / Down** | Move end effector Up / Down |
-| **Move hand Toward / Away from Camera** | Move end effector Forward / Backward |
-| **Tilt wrist Up / Down** | Pitch wrist flex |
-| **Twist wrist Left / Right** | Roll wrist |
-| **Open Palm** | Open gripper fully |
-| **Closed Fist** | Close gripper fully |
-| **Pinch (Thumb + Index)** | Precision mode (25% speed) & fine proportional pinch |
-| **V-Sign (Peace)** | Save current 3D position & joint angles as Waypoint |
-| **OK Sign / Thumbs Up** | Confirm / Activate from Standby / Resume |
-| **Thumbs Down** | Pause / enter Standby |
-| **Crossed Fingers** | Return to calibrated Home position |
-| **Spacebar / ESC** | Independent Emergency Stop (Safety Interlock) |
-
----
-
-## 2. ROS 2 Humble Integration (Digital Twin -> Hardware Bridge)
-
-Run the ROS 2 gesture controller node:
-```bash
-.venv/bin/so101-gesture-ros2 --backend sim --hand webcam --rate 50.0
+```mermaid
+flowchart LR
+    A[Webcam] --> B[MediaPipe<br/>Hand Landmarker]
+    B --> C[Hand features<br/>center · depth · pitch/roll · pinch · fist]
+    C --> D[Filtering<br/>1-Euro · backlash · debounce]
+    D --> E[TeleopController<br/>joystick / position · clutch · gripper lock · e-stop]
+    E --> F[ToolIKSolver<br/>tip position + tool pitch]
+    F --> G{RobotBackend}
+    G --> H[MuJoCo sim]
+    G --> I[Real SO-101<br/>LeRobot]
+    E --> J[ROS 2 node<br/>JointTrajectory]
 ```
 
-### ROS 2 Architecture
-The node establishes a complete pipeline:
-$$\text{Webcam} \longrightarrow \text{Vision Filter \& Calibration} \longrightarrow \text{MuJoCo Digital Twin IK} \longrightarrow \text{ROS 2 Topics} \longrightarrow \text{Hardware / Controllers}$$
-
-- **Published Topics**:
-  - `/so101/joint_trajectory_controller/joint_trajectory` (`trajectory_msgs/JointTrajectory`): For standard ROS 2 controllers & MoveIt 2.
-  - `/robot_arm/joint_commands` (`std_msgs/Float64MultiArray`): Direct joint angles for micro-ROS or serial motor drivers.
-  - `/robot_arm/teleop_status` (`std_msgs/String`): Broadcasts live JSON telemetry (mode, gesture, coordinates, IK error, actual joint states).
-  - `/robot_arm/waypoints` (`std_msgs/String`): Broadcasts saved waypoint list.
-- **Subscribed Topics**:
-  - `/joint_states` (`sensor_msgs/JointState`): Real-time hardware feedback monitoring with timeout detection (>1.0s triggers safe hold).
-  - `/robot_arm/emergency_stop` (`std_msgs/Bool`): External physical safety interlock.
-
----
-
-## 3. Alternative: Mock Keyboard Hand (Without Camera)
-```bash
-.venv/bin/so101-teleop --backend sim --hand mock
-```
-
-#### Simulated Hand Controls (Focus the MuJoCo Viewer Window)
-| Key | Action |
+| Stage | File |
 | --- | --- |
-| **Arrow Up / Down** | Move hand forward / back (Leap $-Z$ / $+Z \to$ Robot $+X$ / $-X$) |
-| **Arrow Left / Right** | Move hand left / right (Leap $-X$ / $+X \to$ Robot $+Y$ / $-Y$) |
-| **Page Up / Page Down** | Move hand up / down (Leap $+Y$ / $-Y \to$ Robot $+Z$ / $-Z$) |
-| **`I` / `K`** | Tilt wrist pitch up / down ($\pm 5^\circ$) |
-| **`J` / `L`** | Roll wrist counter-clockwise / clockwise ($\pm 5^\circ$) |
-| **`U` / `O`** | Open / close pinch (gripper) |
-| **`G`** | Toggle fist (pause or resume teleoperation) |
-| **`H`** | Toggle hand visibility (simulate pulling hand away from sensor) |
+| Hand tracking, filtering, calibration, on-screen display | [`backends/webcam_hand.py`](src/so101_teleop/backends/webcam_hand.py) |
+| Gesture classification | [`src/gesture_recognition/`](src/gesture_recognition) |
+| Control modes, clutch, safety, joystick dynamics | [`teleop.py`](src/so101_teleop/teleop.py) |
+| IK solvers, workspace limits, grasp geometry | [`ik.py`](src/so101_teleop/ik.py) |
+| Simulation / hardware backends | [`backends/sim_robot.py`](src/so101_teleop/backends/sim_robot.py), [`backends/real_robot.py`](src/so101_teleop/backends/real_robot.py) |
+| ROS 2 bridge | [`ros2/gesture_controller_node.py`](src/so101_teleop/ros2/gesture_controller_node.py) |
+| Tunable parameters | [`config.py`](src/so101_teleop/config.py) |
 
----
+## Quickstart
 
-## 2. Interactive Learning Demos (All Sim-Ready)
+Requires Python 3.10+ on Linux (tested on Ubuntu 22.04) and, for webcam control, any USB/laptop camera.
 
-| Command | Upstream Origin | What it Demonstrates |
+```bash
+git clone https://github.com/ras-al/so101-gesture-teleop.git
+cd so101-gesture-teleop
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+
+so101-teleop                 # webcam + MuJoCo pick-and-place scene
+so101-teleop --hand mock     # no camera: drive the hand with the keyboard
+pytest                       # run the test suite
+```
+
+### Webcam controls
+
+1. **Calibrate:** hold your hand still in front of the camera for 5 s. That spot becomes the center.
+2. **Start:** show an open palm.
+3. **Drive:** move your hand off center. A box and an arrow in the camera window show the center and your push.
+
+| Hand action | Robot action |
+| --- | --- |
+| Move hand left / right / up / down | Gripper moves that way (farther = faster) |
+| Move hand toward / away from the camera | Gripper moves forward / back |
+| Hand back in the center box | Arm stops |
+| Tilt fingers toward / away from the camera | Gripper points down / up (upright hand = 60° down) |
+| Twist hand | Wrist roll |
+| Pinch thumb + index | Close gripper (proportional) |
+| Fist | Clutch: arm holds while closed |
+| Thumbs down / thumbs up or OK | Pause / resume |
+| V-sign | Save a waypoint |
+| Crossed fingers | Return to the start pose |
+
+With **two hands** visible, the right hand drives position and the left hand controls wrist
+and gripper. Keys in the webcam window: **P** precision mode (25% speed), **R** reset
+objects, **C** recalibrate, **Space** emergency stop, **Q** quit.
+
+Prefer the arm to copy your hand displacement directly? Use `--control position`.
+
+### Keyboard (mock hand)
+
+Focus the MuJoCo window. **Arrows / PageUp / PageDown** move the hand, **I/K** tilt the
+gripper, **J/L** roll, **U/O** open/close the gripper, **G** fist (clutch), **H** hide the hand,
+**R** reset objects.
+
+### Useful options
+
+```bash
+so101-teleop --scene empty                 # bare arm, no objects
+so101-teleop --record session.csv          # log hand + arm data every 20 ms for tuning
+so101-teleop --backend real --port /dev/ttyUSB0   # physical arm (see Hardware)
+python scripts/render_demo.py              # re-render docs/demo.gif
+```
+
+## ROS 2 integration
+
+```bash
+source /opt/ros/humble/setup.bash
+so101-gesture-ros2 --backend sim --hand webcam --rate 50
+```
+
+| Topic | Type | Direction |
 | --- | --- | --- |
-| `.venv/bin/so101-fk` | `fk_test.py` | Drag joint sliders in MuJoCo; prints live fingertip XYZ |
-| `.venv/bin/so101-ik` | `ik_test.py` | Damped least-squares Jacobian IK error convergence |
-| `.venv/bin/so101-drag-ik` | `drag_ik.py` | Arrow keys nudge target; arm follows within `MAX_STEP` |
-| `.venv/bin/so101-goto-ik` | `goto_ik.py` | Place target with arrow keys; press **Enter** to glide with S-curve easing |
-| `.venv/bin/so101-visuals --mode nudge` | `visuals.py` | Wiggles each joint and draws colored fingertip trails (visualizes the Jacobian) |
-| `.venv/bin/so101-visuals --mode fk` | `visuals.py` | Steps through preset joint configurations |
-| `.venv/bin/so101-wave` | `wave.py` | Coordinated multi-joint sine-wave motion |
-| `.venv/bin/so101-mirror` | `mirror.py` | Syncs robot joint state to MuJoCo digital twin |
+| `/so101/joint_trajectory_controller/joint_trajectory` | `trajectory_msgs/JointTrajectory` | publish |
+| `/robot_arm/joint_commands` | `std_msgs/Float64MultiArray` | publish |
+| `/robot_arm/teleop_status` | `std_msgs/String` (JSON telemetry) | publish |
+| `/robot_arm/waypoints` | `std_msgs/String` | publish |
+| `/joint_states` | `sensor_msgs/JointState` (1 s timeout → safe hold) | subscribe |
+| `/robot_arm/emergency_stop` | `std_msgs/Bool` | subscribe |
 
----
+The ROS 2 tests run automatically when `rclpy` is available and are skipped otherwise.
 
-## 3. Teleoperation Architecture & Tuning
+## Learning demos
 
-### Decoupled 3-DOF Wrist IK
-Unlike naive 5-DOF IK which forces the wrist joints to sacrifice orientation to compensate for positional error, the IK here only solves for `[shoulder_pan, shoulder_lift, elbow_flex]` to position the `wrist` body:
-$$\Delta q = J^T (J J^T + \lambda^2 I)^{-1} e$$
-The wrist joints (`wrist_flex` and `wrist_roll`) copy hand tilt and roll directly with gains:
-- `WRIST_GAIN = -1.0`
-- `ROLL_GAIN = 1.0`
+| Command | What it shows |
+| --- | --- |
+| `so101-fk` | Joint sliders; live fingertip XYZ |
+| `so101-ik` | Damped least-squares IK convergence |
+| `so101-drag-ik` / `so101-goto-ik` | Keyboard-driven IK target, rate-limited / S-curve motion |
+| `so101-visuals --mode nudge` | Per-joint fingertip trails (visualizes the Jacobian) |
+| `so101-wave` | Coordinated multi-joint motion |
+| `so101-mirror` | Mirror a real arm into the digital twin |
 
-### Relative Clutch & Fist Pause
-- When a hand appears, teleop does **not** jump to the absolute hand coordinate. It anchors relative to the arm's current position ($A_{\text{hand}}, A_{\text{target}}$).
-- **Fist pause (`grab > 0.9`):** Freezes the arm. You can reposition your hand comfortably in the sensor volume, then make a fist again to resume seamlessly.
+## Project layout
 
-### Gripper Lock
-- If you pull your hand away while grasping an object, the gripper stays clamped.
-- When re-entering the frame, the gripper remains locked until your hand's pinch catches up to the gripper's current state (`target_grip <= grip + 2`), preventing accidental drops.
+```
+├── src/
+│   ├── so101_teleop/        # teleop controller, IK, backends, ROS 2 node, demos
+│   └── gesture_recognition/ # static/dynamic gesture classifier, landmark processing
+├── models/
+│   ├── so101/               # SO-101 MJCF + meshes, scene_objects.xml (pick-and-place)
+│   └── hand_landmarker.task # MediaPipe hand model
+├── tests/                   # pytest suite (controller, filters, IK, physics grasp, ROS 2)
+├── scripts/render_demo.py   # offscreen renderer for the README GIF
+└── docs/                    # demo media
+```
 
----
+## Hardware
 
-## 4. Hardware Bring-Up Guide (When Ready)
+The code drives a physical SO-101 follower arm (Feetech STS3215 servos) through
+[LeRobot](https://github.com/huggingface/lerobot): `pip install -e ".[hardware]"`.
 
-### A. SO-101 Follower Arm
-1. **Power Supply:** Match the supply to your servos. **7.4V STS3215 (standard, cheapest): use a 5V 4A+ supply** (6-7.4V bench supply also OK). **12V STS3215 (high-torque): use 12V 5A+.** Never put 12V on 7.4V servos - it destroys them. USB alone only powers logic, not the servos. 3D-print files are in `hardware/SO-ARM100/STL/SO101/`.
-2. **Wrist Roll Stop Avoidance:** The wrist roll joint has a physical bump. During LeRobot calibration, center the servo halfway between the mechanical stops so the $-180^\circ / +180^\circ$ wrap point falls inside the unreachable bump zone.
-3. **Servo Tuning:** Ensure writes occur while torque is disabled:
-   - Proportional gain: `P_Coefficient = 32` for all joints, `48` for shoulder lift, elbow flex, and wrist roll.
-   - Torque limit: `Torque_Limit = 1000`, `Max_Torque_Limit = 1000` (arm), `700` (gentle grip).
-4. **Digital Twin Alignment:**
-   ```bash
-   .venv/bin/so101-mirror --backend real --port /dev/ttyUSB0
-   ```
-   Move the arm by hand and verify simulation tracks direction. If a joint moves backwards, change `SIGN[j] = -1.0` in `src/so101_teleop/config.py`.
+- **Power:** 7.4 V STS3215 servos need a 5 V 4 A+ supply, and 12 V servos need 12 V 5 A+. Never put 12 V on 7.4 V servos.
+- **Calibration:** center the wrist-roll servo between its mechanical stops during LeRobot calibration.
+- **Twin alignment:** run `so101-mirror --backend real --port /dev/ttyUSB0` and move the arm
+  by hand. If a joint moves the wrong way, flip its `SIGN` in `config.py`.
+- A Leap Motion controller is also supported (`--hand leap`, needs Ultraleap's `leapc-python-bindings`).
 
-### B. Ultraleap / Leap Motion Controller
-1. Install Ultraleap Gemini / Hyperion tracking service for Linux:
-   [Ultraleap Software Guide](https://support.ultraleap.com/hc/en-us/articles/360005517598-What-software-should-I-use-if-I-am-on-a-Mac)
-2. Install Python bindings into the environment:
-   ```bash
-   git clone https://github.com/ultraleap/leapc-python-bindings.git
-   .venv/bin/pip install ./leapc-python-bindings
-   ```
-3. Run with full hardware:
-   ```bash
-   .venv/bin/so101-teleop --backend real --hand leap --port /dev/ttyUSB0
-   ```
+## Roadmap
+
+- [ ] Bring-up and tuning on the physical SO-101
+- [ ] Wrist-camera view and object-relative grasp assistance
+- [ ] Record demonstrations in LeRobot dataset format for imitation learning
+
+## Credits
+
+- **Robot model:** SO-101 MJCF and meshes from [TheRobotStudio/SO-ARM100](https://github.com/TheRobotStudio/SO-ARM100) (Apache-2.0).
+- **Hand tracking model:** [MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) (Apache-2.0).
+- **Starting point:** the project began as a simulation-first port of
+  [Jordaine777/so101-leap-teleop](https://github.com/Jordaine777/so101-leap-teleop) (Leap Motion
+  teleop with a MuJoCo twin). The learning demos in `src/so101_teleop/demos/` are adapted from
+  its scripts. The webcam pipeline, joystick control, tool-tip IK, grasp geometry, pick-and-place
+  scene, gesture recognition, ROS 2 node, and test suite were built in this repository.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
+
+## License
+
+MIT for this repository's own code (see [LICENSE](LICENSE)). Third-party files keep their
+own licenses (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

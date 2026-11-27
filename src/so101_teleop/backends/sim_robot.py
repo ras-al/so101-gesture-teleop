@@ -1,15 +1,17 @@
 """MuJoCo Simulation Backend for SO-101 robot arm."""
 
-from typing import Dict, Tuple, Optional
-import numpy as np
+from typing import Dict, Optional, Tuple
+
 import mujoco
+import numpy as np
 
 from so101_teleop.backends.base import RobotBackend
 from so101_teleop.config import (
-    ARM_JOINTS,
     ALL_JOINTS,
-    ROLL_LIM,
+    ARM_JOINTS,
     FLEX_LIM,
+    HOME_POSE_DEG,
+    ROLL_LIM,
     real_to_sim,
     sim_to_real,
 )
@@ -25,6 +27,7 @@ class SimRobotBackend(RobotBackend):
         physics_substeps: int = 10,
         add_mocap_target: bool = True,
         kinematic_mode: bool = False,
+        start_at_home: bool = True,
     ):
         self.scene_path = scene_path
         self.substeps = physics_substeps
@@ -43,6 +46,34 @@ class SimRobotBackend(RobotBackend):
 
         self.grip_lo, self.grip_hi = self.model.joint("gripper").range
         self._target_mocap_id = 0 if add_mocap_target else None
+
+        if start_at_home:
+            self._apply_pose(HOME_POSE_DEG, gripper_pct=60.0)
+        # Snapshot of the initial scene so free objects can be put back with reset_objects()
+        self._qpos_init = self.data.qpos.copy()
+        self._free_joints = [
+            i for i in range(self.model.njnt)
+            if self.model.jnt_type[i] == mujoco.mjtJoint.mjJNT_FREE
+        ]
+
+    def _apply_pose(self, pose_deg: Dict[str, float], gripper_pct: float) -> None:
+        for j, deg in pose_deg.items():
+            rad = real_to_sim(deg, j)
+            self.data.qpos[self.qadr[j]] = rad
+            self.data.ctrl[self.act_idx[j]] = rad
+        grip_rad = self.grip_lo + gripper_pct / 100.0 * (self.grip_hi - self.grip_lo)
+        self.data.qpos[self.qadr["gripper"]] = grip_rad
+        self.data.ctrl[self.act_idx["gripper"]] = grip_rad
+        mujoco.mj_forward(self.model, self.data)
+
+    def reset_objects(self) -> None:
+        """Put every free-floating object back where the scene file placed it."""
+        for jid in self._free_joints:
+            qa = self.model.jnt_qposadr[jid]
+            da = self.model.jnt_dofadr[jid]
+            self.data.qpos[qa:qa + 7] = self._qpos_init[qa:qa + 7]
+            self.data.qvel[da:da + 6] = 0.0
+        mujoco.mj_forward(self.model, self.data)
 
     def connect(self) -> None:
         """Initialize simulation forward dynamics."""

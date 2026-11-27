@@ -29,3 +29,11 @@ htmlcov/
 
 # Downloaded hardware CAD (TheRobotStudio/SO-ARM100)
 hardware/
+.ruff_cache/
+
+# MuJoCo / run artifacts
+MUJOCO_LOG.TXT
+*.log
+# Teleop session recordings (so101-teleop --record ...)
+*.csv
+recordings/

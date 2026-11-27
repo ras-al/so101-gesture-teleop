@@ -1,18 +1,15 @@
 """Visualization HUD: skeletal overlay, gesture banners, telemetry cards, and trails."""
 
 from typing import Any, Dict, List, Optional, Tuple
+
 import cv2
 import numpy as np
 
 from gesture_recognition.gesture_definitions import (
     HAND_CONNECTIONS,
     DynamicGesture,
-    DynamicMovementData,
-    FingerName,
     GestureResult,
-    HandLandmarkData,
     Handedness,
-    StaticGesture,
 )
 
 

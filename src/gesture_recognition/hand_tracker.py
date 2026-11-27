@@ -3,10 +3,10 @@
 import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
-import cv2
-import numpy as np
 
+import cv2
 import mediapipe as mp
+import numpy as np
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
@@ -14,11 +14,8 @@ from gesture_recognition.dynamic_gesture import DynamicGestureTracker
 from gesture_recognition.gesture_classifier import GestureClassifier
 from gesture_recognition.gesture_definitions import (
     DynamicGesture,
-    DynamicMovementData,
     GestureResult,
-    HandLandmarkData,
     Handedness,
-    StaticGesture,
 )
 from gesture_recognition.landmark_processor import LandmarkProcessor
 

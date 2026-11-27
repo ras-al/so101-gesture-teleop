@@ -1,15 +1,15 @@
 """Unit tests for SO-101 Gesture Controller ROS 2 Node."""
 
 import json
-import numpy as np
-import pytest
-import rclpy
-from std_msgs.msg import Bool, Float64MultiArray, String
-from sensor_msgs.msg import JointState
-from trajectory_msgs.msg import JointTrajectory
 
-from so101_teleop.config import ARM_JOINTS, ALL_JOINTS
-from so101_teleop.backends.base import HandState
+import pytest
+
+# Needs a sourced ROS 2 install (e.g. /opt/ros/humble); skipped elsewhere such as CI.
+rclpy = pytest.importorskip("rclpy")
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool
+
+from so101_teleop.config import ALL_JOINTS, ARM_JOINTS
 from so101_teleop.ros2.gesture_controller_node import SO101GestureControllerNode
 
 

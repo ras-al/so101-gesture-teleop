@@ -1,12 +1,25 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "so101-teleop"
-version = "0.1.0"
-description = "Simulation-first SO-101 Leap Motion teleoperation and IK toolkit"
+version = "0.2.0"
+description = "Webcam hand-gesture teleoperation for the SO-101 robot arm: MediaPipe hand tracking, joystick-style control, gripper-tip IK, and a MuJoCo pick-and-place simulation"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "rasal" }]
 requires-python = ">=3.10"
+keywords = ["robotics", "teleoperation", "mujoco", "mediapipe", "inverse-kinematics", "so-101", "lerobot", "ros2"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
 dependencies = [
     "mujoco>=3.0.0",
     "numpy>=1.24.0",
@@ -15,10 +28,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0.0"]
-hardware = [
-    "lerobot",
-]
+dev = ["pytest>=7.0.0", "ruff>=0.5.0", "pillow>=9.0"]
+hardware = ["lerobot"]
 
 [project.scripts]
 so101-teleop = "so101_teleop.teleop:main"
@@ -35,6 +46,20 @@ so101-gesture-ros2 = "so101_teleop.ros2.gesture_controller_node:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "gesture_recognition/tests"]
-pythonpath = ["."]
+testpaths = ["tests"]
+pythonpath = ["src"]
+# ROS 2 Humble's pytest plugins break collection when /opt/ros is sourced
 addopts = "-p no:launch_testing -p no:launch_ros"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["hardware"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# rclpy is imported via pytest.importorskip before the ROS-dependent imports
+"tests/test_ros2_node.py" = ["E402"]

@@ -1,6 +1,7 @@
 """Unit tests for gesture recognition pipeline: filters, static gestures, dynamic movement, and HUD."""
 
 from typing import Dict, List, Tuple
+
 import numpy as np
 import pytest
 

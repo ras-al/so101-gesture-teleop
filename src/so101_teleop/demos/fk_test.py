@@ -1,6 +1,7 @@
 """Forward Kinematics test in MuJoCo (no hardware required)."""
 
 import time
+
 import mujoco
 import mujoco.viewer
 

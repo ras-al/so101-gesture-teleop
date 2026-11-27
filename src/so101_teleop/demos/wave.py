@@ -4,9 +4,8 @@ import argparse
 import math
 import time
 
-from so101_teleop.config import ALL_JOINTS, CALIBRATION_ID, DEFAULT_PORT
 from so101_teleop.backends.sim_robot import SimRobotBackend
-
+from so101_teleop.config import ALL_JOINTS, CALIBRATION_ID, DEFAULT_PORT
 
 MOTION = {
     "shoulder_pan":  (30.0, 0.5, 0.0),

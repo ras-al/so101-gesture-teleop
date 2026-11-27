@@ -1,9 +1,10 @@
 """Inverse Kinematics convergence test in MuJoCo (no hardware required)."""
 
 import time
-import numpy as np
+
 import mujoco
 import mujoco.viewer
+import numpy as np
 
 from so101_teleop.config import ARM_JOINTS
 from so101_teleop.ik import IKSolver, load_so101_model
